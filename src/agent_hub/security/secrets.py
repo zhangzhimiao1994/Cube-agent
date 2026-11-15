@@ -19,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_hub.db.models import SecretRow
+from agent_hub.qualification.mutation import identity_mutation
 
 _DOMAIN_SEPARATOR = b"agent-hub-secret-v1"
 _FINGERPRINT_KEY_LABEL = _DOMAIN_SEPARATOR + b"\x00fingerprint-key"
@@ -301,6 +302,7 @@ class SecretService:
         self._cipher = cipher
         self._repository = repository or SecretRepository()
 
+    @identity_mutation
     async def create_or_get(
         self, tenant_id: UUID, actor_id: UUID | None, plaintext: str
     ) -> SecretReference:

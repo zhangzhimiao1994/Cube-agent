@@ -338,25 +338,27 @@ class _GuardedTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         call = self._call
-        call.scope.check()
-        # A previous HTTP error must reach accounting before compatibility I/O.
-        await call.finish("error")
-        attempt = await call.scope.issue(call)
-        try:
+        from agent_hub.qualification.installed import physical_identity_guard
+        async with physical_identity_guard():
             call.scope.check()
-            attempt.delegated = True
-            response = await self._delegate.handle_async_request(request)
-            attempt.http_status = response.status_code
-            return response
-        except asyncio.CancelledError:
-            call.scope.stop()
-            raise
-        except Exception:
-            if call.scope._purpose == "review":
+            # A previous HTTP error must reach accounting before compatibility I/O.
+            await call.finish("error")
+            attempt = await call.scope.issue(call)
+            try:
+                call.scope.check()
+                attempt.delegated = True
+                response = await self._delegate.handle_async_request(request)
+                attempt.http_status = response.status_code
+                return response
+            except asyncio.CancelledError:
                 call.scope.stop()
-            # Primary accounting must first deliver this issued UNKNOWN; later
-            # authorized calls get a new permit, never a replay/refund of this one.
-            raise
+                raise
+            except Exception:
+                if call.scope._purpose == "review":
+                    call.scope.stop()
+                # Primary accounting must first deliver this issued UNKNOWN; later
+                # authorized calls get a new permit, never a replay/refund of this one.
+                raise
 
     async def aclose(self) -> None:
         await self._delegate.aclose()

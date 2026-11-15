@@ -13,6 +13,7 @@ from agent_hub.config.repository import (
     ConfigStatusError,
 )
 from agent_hub.config.schema import PlatformConfig
+from agent_hub.qualification.mutation import identity_mutation
 
 ConfigPublishedAction = Literal["publish", "rollback"]
 
@@ -86,6 +87,7 @@ class ConfigService:
                 actor_id=actor_id,
             )
 
+    @identity_mutation
     async def publish(
         self,
         tenant_id: UUID,
@@ -130,6 +132,7 @@ class ConfigService:
         )
         return published
 
+    @identity_mutation
     async def publish_revision(
         self,
         tenant_id: UUID,
@@ -171,6 +174,7 @@ class ConfigService:
         )
         return published
 
+    @identity_mutation
     async def rollback(
         self,
         tenant_id: UUID,

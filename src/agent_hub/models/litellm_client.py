@@ -1072,6 +1072,38 @@ async def _aclose_ignoring_failures(client: _HTTPClient | None) -> bool:
     return False
 
 
+class _IdentityGuardedTransport(httpx.AsyncBaseTransport):
+    """Root admission at the actual wire without inventing a budget attempt."""
+
+    def __init__(self, delegate: httpx.AsyncBaseTransport) -> None:
+        self._delegate = delegate
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        from agent_hub.qualification.installed import physical_identity_guard
+
+        async with physical_identity_guard():
+            return await self._delegate.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._delegate.aclose()
+
+
+def _root_identity_required() -> bool:
+    from agent_hub.qualification.mutation import installation_required
+
+    return installation_required()
+
+
+def _identity_transport(
+    delegate: httpx.AsyncBaseTransport, call: _PhysicalCall | None, *, required: bool,
+) -> httpx.AsyncBaseTransport:
+    if call is not None:
+        return _GuardedTransport(delegate, call)
+    if required:
+        return _IdentityGuardedTransport(delegate)
+    return delegate
+
+
 class LiteLLMClient:
     """OpenAI-compatible Chat Completions transport for LiteLLM Proxy."""
 
@@ -1095,13 +1127,16 @@ class LiteLLMClient:
         call = _current_physical_call()
         if call is not None and self._custom_http_factory:
             raise call.scope.stop()
-        if call is None and self._network_delegate_factory is None:
+        required = call is None and _root_identity_required()
+        if required and self._custom_http_factory:
+            raise ModelClientError("root identity requires guarded HTTP transport")
+        if call is None and not required and self._network_delegate_factory is None:
             return self._http_client_factory(timeout=timeout)
         delegate = (httpx.AsyncHTTPTransport(retries=0) if self._network_delegate_factory is None
                     else self._network_delegate_factory())
         return cast(_HTTPClient, httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, trust_env=False,
-            transport=delegate if call is None else _GuardedTransport(delegate, call),
+            transport=_identity_transport(delegate, call, required=required),
         ))
 
     def _new_openai_client(
@@ -1110,16 +1145,21 @@ class LiteLLMClient:
         call = _current_physical_call()
         if call is not None and self._custom_client_factory:
             raise call.scope.stop()
-        if call is None and self._network_delegate_factory is None:
+        required = call is None and _root_identity_required()
+        if required and self._custom_client_factory:
+            raise ModelClientError("root identity requires guarded SDK transport")
+        if call is None and not required and self._network_delegate_factory is None:
             return self._client_factory(api_key=api_key, base_url=base_url, max_retries=max_retries)
         delegate = (httpx.AsyncHTTPTransport(retries=0) if self._network_delegate_factory is None
                     else self._network_delegate_factory())
         http_client = httpx.AsyncClient(
             follow_redirects=False, trust_env=False,
-            transport=delegate if call is None else _GuardedTransport(delegate, call),
+            transport=_identity_transport(delegate, call, required=required),
         )
         return cast(_OpenAIClient, AsyncOpenAI(
-            api_key=api_key, base_url=base_url, max_retries=0, http_client=http_client,
+            api_key=api_key, base_url=base_url,
+            max_retries=max_retries if call is None and self._network_delegate_factory is None else 0,
+            http_client=http_client,
         ))
 
     def complete(

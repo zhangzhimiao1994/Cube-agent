@@ -1,0 +1,124 @@
+"""Orchestration fault tests: local disk boundary, not a Root/PG proof."""
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Protocol, cast
+
+import pytest
+
+from agent_hub.qualification.issuance import Claim
+from agent_hub.qualification.maintenance import IdentityFrame, MaintenanceService
+from agent_hub.qualification.store import InstallationPolicy
+
+from .test_issuance import Disk
+from .test_lifecycle import evidence, identity, manifest, wire
+
+
+class IssuerFixture(Protocol):
+    calls: int
+    issue: Callable[[Claim, dict[str, object]], dict[str, object]]
+
+
+class ReplaceHook(Protocol):
+    replace_current: Callable[[bytes, bytes], None]
+
+
+def setup(tmp_path: Path) -> tuple[MaintenanceService, Disk, list[str], IssuerFixture]:
+    from agent_hub.qualification.lifecycle import Identity
+    from agent_hub.qualification.maintenance import MaintenanceService
+    io = Disk(tmp_path)
+    now = datetime.now(UTC)
+    old = evidence(now - timedelta(seconds=1))
+    initial = manifest(old)
+    initial['issued_at'] = (now-timedelta(hours=1)).isoformat()
+    io.current_raw = wire(initial)
+    io.evidence_files = {__import__('hashlib').sha256(old).hexdigest(): old}
+    events: list[str] = []
+    # This focused fixture implements only the policy fields read by maintenance.
+    policy = cast(InstallationPolicy, SimpleNamespace(max_lifetime_seconds=21600, observation_max_age_seconds=30,
+                             renew_before_seconds=600, identity=Identity(**identity())))
+    @asynccontextmanager
+    async def frame() -> AsyncIterator[IdentityFrame]:
+        events.append('SH-enter')
+        try:
+            yield SimpleNamespace(epoch=7, policy_sha256='a'*64)
+        finally:
+            events.append('SH-exit')
+    class Collector:
+        async def collect(self, held: IdentityFrame) -> dict[str, object]:
+            assert events[-1] != 'SH-exit'
+            events.append('collect')
+            return {'local_fixture': True}
+    class Issuer:
+        calls = 0
+        def issue(self, claim: Claim, observation: dict[str, object]) -> dict[str, object]:
+            assert json.loads(cast(bytes, io.head))['phase'] == 'CLAIMED'
+            assert events[-1] == 'collect'
+            events.append('issuer')
+            self.calls += 1
+            record = json.loads(old)
+            record['valid_until'] = claim.valid_until.isoformat()
+            return {'status': 'EVIDENCE_RENDERED_NOT_INSTALLED', 'blockers': [], 'records': {'evidence': record}}
+    issuer = Issuer()
+    return MaintenanceService(io, policy, 'a'*64, frame, Collector(), issuer), io, events, cast(IssuerFixture, issuer)
+
+
+@pytest.mark.asyncio
+async def test_claim_issuer_cas_readback_all_inside_shared_frame(tmp_path: Path) -> None:
+    service, io, events, issuer = setup(tmp_path)
+    original = io.replace_current
+    def replace(old: bytes, new: bytes) -> None:
+        assert events[-1] == 'issuer'
+        original(old, new)
+    cast(ReplaceHook, io).replace_current = replace
+    assert await service.run() == 'COMMITTED'
+    assert issuer.calls == 1
+    assert events == ['SH-enter', 'collect', 'issuer', 'SH-exit']
+    assert json.loads(cast(bytes, io.head))['phase'] == 'COMPLETED'
+
+
+@pytest.mark.asyncio
+async def test_issuer_exception_is_unknown_and_never_reissued(tmp_path: Path) -> None:
+    from agent_hub.qualification.lifecycle import QualificationUnavailable
+    service, io, _events, issuer = setup(tmp_path)
+    def crash(*args: object) -> dict[str, object]:
+        issuer.calls += 1
+        raise ValueError('credential/source/message body MUST NOT escape')
+    issuer.issue = crash
+    with pytest.raises(QualificationUnavailable, match='maintenance_unknown'):
+        await service.run()
+    assert await service.run() == 'HELD_UNKNOWN'
+    assert issuer.calls == 1
+    assert json.loads(cast(bytes, io.head))['phase'] == 'HELD_UNKNOWN'
+
+
+@pytest.mark.asyncio
+async def test_crash_after_pointer_recovers_same_operation_without_issuer(tmp_path: Path) -> None:
+    from agent_hub.qualification.lifecycle import QualificationUnavailable
+    service, io, _events, issuer = setup(tmp_path)
+    io.fail_after_pointer = True
+    with pytest.raises(QualificationUnavailable):
+        await service.run()
+    operation = json.loads(cast(bytes, io.head))['claim']['operation_id']
+    io.fail_after_pointer = False
+    assert await service.run() == 'COMPLETED_NO_REISSUE'
+    assert issuer.calls == 1
+    assert json.loads(cast(bytes, io.head))['claim']['operation_id'] == operation
+
+
+@pytest.mark.asyncio
+async def test_unknown_never_even_collects_or_changes_pointer(tmp_path: Path) -> None:
+    service, io, events, issuer = setup(tmp_path)
+    from agent_hub.qualification.issuance import IssuanceLedger
+    now = datetime.now(UTC)
+    IssuanceLedger(io, max_lifetime_seconds=21600).begin(expected_manifest=io.current_raw,
+        policy_sha256='a'*64, epoch=7, issued_at=now, valid_until=now+timedelta(hours=6))
+    before = io.current_raw
+    assert await service.run() == 'HELD_UNKNOWN'
+    assert events == ['SH-enter', 'SH-exit'] and issuer.calls == 0
+    assert io.current_raw == before

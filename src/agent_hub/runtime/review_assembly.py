@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -19,7 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Unpack, cast
+from typing import Any, Literal, Protocol, Unpack, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
@@ -236,7 +235,37 @@ def runtime_source_fingerprint() -> str:
         "runs/automatic_project_inputs.py",
         "capabilities/python_project_service.py",
         "capabilities/python_project_lifecycle.py",
-    )
+        "qualification/__init__.py",
+        "qualification/barrier.py",
+        "qualification/bootstrap.py",
+        "qualification/collector.py",
+        "qualification/configuration.py",
+        "qualification/database.py",
+        "qualification/database_install.py",
+        "qualification/database_packet.py",
+        "qualification/database_roles.py",
+        "qualification/deployment.py",
+        "qualification/installation.py",
+        "qualification/installed.py",
+        "qualification/issuance.py",
+        "qualification/issuer.py",
+        "qualification/lifecycle.py",
+        "qualification/locking.py",
+        "qualification/maintenance.py",
+        "qualification/mutation.py",
+        "qualification/postgres_ex.py",
+        "qualification/provenance.py",
+        "qualification/publication.py",
+        "qualification/replacement.py",
+        "qualification/replacement_io.py",
+        "qualification/requalification.py",
+        "qualification/requalification_sql.py",
+        "qualification/requalify_service.py",
+        "qualification/service.py",
+        "qualification/source.py",
+        "qualification/store.py",
+        "qualification/support.py",
+    )  # type: tuple[str, ...]
     digest = hashlib.sha256()
     for name in sorted(files):
         digest.update(name.encode() + b"\0" + hashlib.sha256((root / name).read_bytes()).digest())
@@ -338,6 +367,21 @@ class VerifiedReviewActivation:
 
 
 def _load_verified_server_review_evidence(
+    path: Path, *, expected_sha256: str, valid_at: datetime,
+) -> VerifiedReviewActivation:
+    """Compatibility path reader; root sources pass already-anchored bytes below."""
+    try:
+        if not path.is_absolute() or not re.fullmatch("[a-f0-9]{64}", expected_sha256) or valid_at.utcoffset() != timedelta(0):
+            raise ValueError
+        with path.open("rb") as stream:
+            body = stream.read(131073)
+    except (OSError, ValueError, TypeError):
+        raise ValueError("invalid server review evidence") from None
+    return _parse_verified_server_review_evidence(body, path, expected_sha256=expected_sha256, valid_at=valid_at)
+
+
+def _parse_verified_server_review_evidence(
+    body: bytes,
     path: Path,
     *,
     expected_sha256: str,
@@ -364,8 +408,6 @@ def _load_verified_server_review_evidence(
             or valid_at.utcoffset() != timedelta(0)
         ):
             raise ValueError
-        with path.open("rb") as stream:
-            body = stream.read(131073)
         if len(body) > 131072 or hashlib.sha256(body).hexdigest() != expected_sha256:
             raise ValueError
         document = _EvidenceDocument.model_validate(json.loads(body, object_pairs_hook=unique))
@@ -464,6 +506,11 @@ class ServerReviewEvidenceSource:
         return result
 
 
+class ReviewEvidenceSource(Protocol):
+    def current(self) -> VerifiedReviewActivation: ...
+    def admitted(self, binding: Mapping[str, JsonValue], *, admitted_at: datetime) -> VerifiedReviewActivation: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _Snapshot:
     tenant_id: UUID
@@ -481,6 +528,7 @@ class ReviewExecution:
     snapshot: _Snapshot
     activation_binding: Mapping[str, JsonValue] | None = None
     admitted_at: datetime | None = None
+    identity_source: ReviewEvidenceSource | None = None
 
 
 _execution: ContextVar[ReviewExecution | None] = ContextVar(
@@ -639,7 +687,7 @@ class ReviewAssemblyBroker:
             [], tuple[tuple[ProviderBillingContract, ...], WorkerReviewVerification] | None
         ]
         | None = None,
-        evidence_source: ServerReviewEvidenceSource | None = None,
+        evidence_source: ReviewEvidenceSource | None = None,
         runtime_authorization_timeout_seconds: float | None = None,
     ) -> None:
         from agent_hub.runs.execution_clock import authorization_seconds
@@ -729,6 +777,9 @@ class ReviewAssemblyBroker:
             != execution.snapshot.catalog_sha256
         ):
             raise ReviewAssemblyUnavailable("review_configuration_changed")
+        verify_database = getattr(self._evidence_source, "verify_database_control", None)
+        if verify_database is not None:
+            await verify_database(self._sessions)
         # No await may follow this file hash/expiry/source check in this callback.
         self._require_execution_activation(execution)
         from agent_hub.capabilities.execution_authority import _trusted_review_context
@@ -767,6 +818,19 @@ class ReviewAssemblyBroker:
         if config.reviewer_logical_model not in platform.models:
             return None, "model_alias_missing"
         fingerprint = catalog_fingerprint(platform)
+        verify_profile = getattr(self._evidence_source, "verify_control_plane", None)
+        if verify_profile is not None:
+            try:
+                if not callable(verify_profile):
+                    return None, "evidence_invalid"
+                verify_database = getattr(self._evidence_source, "verify_database_control", None)
+                if not callable(verify_database):
+                    return None, "evidence_invalid"
+                verify_profile(tenant_id, config, current.version, fingerprint)
+                checker = cast(Callable[[async_sessionmaker[AsyncSession]], Awaitable[None]], verify_database)
+                await checker(self._sessions)
+            except (OSError, ValueError, TypeError):
+                return None, "evidence_invalid"
         records, verification = self._contracts, self._verification
         if activation is not None:
             records, verification = activation.contracts, activation.verification
@@ -829,8 +893,12 @@ class ReviewAssemblyBroker:
                 rejected[alias] = "provider_contract_missing"
                 continue
             try:
-                if not await self._secrets.fingerprint(tenant_id, deployment.secret_ref):
+                credential_fingerprint = await self._secrets.fingerprint(tenant_id, deployment.secret_ref)
+                if not credential_fingerprint:
                     raise ValueError
+                verify_secret = getattr(self._evidence_source, "verify_secret_fingerprint", None)
+                if verify_secret is not None:
+                    verify_secret(deployment.secret_ref, credential_fingerprint)
             except Exception:  # noqa: BLE001 - metadata only, no key decryption/provider RPC.
                 rejected[alias] = "secret_unavailable"
                 continue
@@ -1218,7 +1286,7 @@ class ReviewAssemblyBroker:
                 + _physical_scope_timeout_seconds(context, record.routing_decision, profile),
             trusted_contexts=snapshot.contracts,
         )
-        return ReviewExecution(budget, snapshot, activation_binding, admitted_at)
+        return ReviewExecution(budget, snapshot, activation_binding, admitted_at, self._evidence_source)
 
     def gate_factory(self, backend: object) -> ConcreteModelReviewGate:
         from agent_hub.capabilities.review_context import (
@@ -1280,17 +1348,14 @@ def build_review_broker(
     redis_client: object,
     runtime_authorization_timeout_seconds: float | None = None,
 ) -> ReviewAssemblyBroker:
-    # Deployment environment is a server control plane. Neither field exists
-    # in settings, model catalog payloads, action arguments or app.state maps.
-    path = os.environ.get("AGENT_HUB_REVIEW_EVIDENCE_FILE")
-    digest = os.environ.get("AGENT_HUB_REVIEW_EVIDENCE_SHA256")
+    # The only product trust anchor is the root-installed immutable policy.
+    # No environment/tenant/HTTP field may install an activation source.
+    from agent_hub.qualification.installed import installed_source
 
-    def evidence() -> tuple[tuple[ProviderBillingContract, ...], WorkerReviewVerification] | None:
-        if path is None and digest is None:
-            return None
-        if not path or not digest:
-            raise ValueError("invalid server review evidence")
-        return load_server_review_evidence(Path(path), expected_sha256=digest)
+    source = installed_source()
+    bind_sessions = getattr(source, "bind_sessions", None)
+    if bind_sessions is not None:
+        bind_sessions(session_factory)
 
     async def capacity(tenant_id: UUID, deployments: tuple[Deployment, ...]) -> CapacityPool:
         async def fingerprint(secret_ref: str) -> str:
@@ -1306,8 +1371,8 @@ def build_review_broker(
         secret_service=secret_service,
         capacity_factory=capacity,
         runtime_authorization_timeout_seconds=runtime_authorization_timeout_seconds,
-        evidence_loader=evidence if not path or not digest else None,
-        evidence_source=ServerReviewEvidenceSource(Path(path), digest) if path and digest else None,
+        evidence_loader=None,
+        evidence_source=source,
     )
 
 

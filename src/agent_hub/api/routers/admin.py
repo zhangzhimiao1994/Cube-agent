@@ -139,6 +139,7 @@ from agent_hub.plugins.dependency_policy import (
 )
 from agent_hub.plugins.execution_authority import GeneratedExecutionAuthority
 from agent_hub.plugins.schemas import PluginSchemaError, plugin_schema_validator
+from agent_hub.qualification.mutation import identity_admin_mutation
 from agent_hub.recovery_metadata import (
     ORCHESTRATION_CONTRACT_RECOVERY_HINT,
     ORCHESTRATION_CONTRACT_RECOVERY_STRATEGY,
@@ -14168,6 +14169,7 @@ class PersistentAdminResourceService(InMemoryAdminResourceService):
                 )
             return dict(row.payload)
 
+    @identity_admin_mutation
     async def _upsert_admin_payload(
         self,
         kind: str,
@@ -14273,6 +14275,7 @@ class PersistentAdminResourceService(InMemoryAdminResourceService):
             await session.execute(statement)
         return True
 
+    @identity_admin_mutation
     async def _mutate_admin_payloads(
         self,
         *,
@@ -14333,6 +14336,7 @@ class PersistentAdminResourceService(InMemoryAdminResourceService):
                 )
         return True
 
+    @identity_admin_mutation
     async def _delete_admin_payload(
         self,
         kind: str,
