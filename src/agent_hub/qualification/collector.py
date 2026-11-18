@@ -157,6 +157,15 @@ def validate_inventories(policy: InstallationPolicy, source: Mapping[str, str], 
         _need(actual == expected and sha256(_canonical(dict(actual))) == digest, 'collector_inventory_changed')
 
 
+def matches_deepseek_flash_provider(model: str, api_base: str | None) -> bool:
+    return model == 'deepseek-v4-flash' and api_base in {
+        'https://api.deepseek.com',
+        'https://api.deepseek.com/',
+        'https://api.deepseek.com/v1',
+        'https://api.deepseek.com/v1/',
+    }
+
+
 class NativeLiveCollector:
     def __init__(self, policy: InstallationPolicy, ancestry: VerifiedAncestry) -> None:
         self.policy, self.ancestry = policy, ancestry
@@ -210,8 +219,7 @@ class NativeLiveCollector:
         # catalog. Genesis proves its provider contract; it is not a perpetual
         # equality assertion against every later supported catalog revision.
         definition=config_model.models['deepseek'].deployments[0]
-        _need(definition.model=='deepseek-v4-flash' and definition.api_base is not None
-              and definition.api_base.rstrip('/')=='https://api.deepseek.com', 'collector_provider_changed')
+        _need(matches_deepseek_flash_provider(definition.model, definition.api_base), 'collector_provider_changed')
         metadata={'official_endpoint':original_catalog['official_endpoint'],
             'metadata_patch_eligible':original_catalog['metadata_patch_eligible'],
             'catalog_after_sha256':policy.identity.catalog,

@@ -23,7 +23,12 @@ from typing import Any, Protocol, cast
 from agent_hub.config.schema import PlatformConfig
 from agent_hub.runtime.review_assembly import catalog_fingerprint, runtime_source_fingerprint
 
-from .collector import dependency_roots, inventory, validate_inventories
+from .collector import (
+    dependency_roots,
+    inventory,
+    matches_deepseek_flash_provider,
+    validate_inventories,
+)
 from .database_packet import render_activation_sql
 from .installation import validate_installation_receipt, validate_installation_request
 from .lifecycle import QualificationUnavailable, _canonical, _need, _object, parse_manifest, sha256
@@ -474,8 +479,7 @@ def install_qualification(raw: bytes, *, issuer_fd: int, identity_fd: int, paren
     platform=PlatformConfig.model_validate(catalog)
     _need(catalog_fingerprint(platform)==policy.identity.catalog and sha256(_canonical(settings))==policy.identity.settings,'bootstrap_control_plane_changed')
     definition=platform.models['deepseek'].deployments[0]
-    _need(definition.model=='deepseek-v4-flash' and definition.api_base is not None
-          and definition.api_base.rstrip('/')=='https://api.deepseek.com','bootstrap_provider_changed')
+    _need(matches_deepseek_flash_provider(definition.model, definition.api_base),'bootstrap_provider_changed')
     proof_namespace=writer.directory('proofs'); code_namespace=writer.directory('code')
     if head is None:
         now=datetime.now(UTC)

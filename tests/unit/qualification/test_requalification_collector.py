@@ -5,6 +5,7 @@ checks and inventory comparisons run. Genesis ancestry deliberately stays old.
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 from collections.abc import Iterator
@@ -20,23 +21,40 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_hub.config.schema import PlatformConfig
 from agent_hub.qualification import collector, configuration
-from agent_hub.qualification.lifecycle import _canonical, sha256
+from agent_hub.qualification.lifecycle import QualificationUnavailable, _canonical, sha256
 from agent_hub.qualification.provenance import VerifiedAncestry
 from agent_hub.qualification.requalification import plan_requalification
 from agent_hub.qualification.store import InstallationPolicy, parse_policy, policy_document
+from agent_hub.runtime.review_assembly import catalog_fingerprint
 
 from .test_requalification import NEW_REF, fixture
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_base", "expected"),
+    [
+        ("https://api.deepseek.com", True),
+        ("https://api.deepseek.com/v1", True),
+        ("https://api.deepseek.com/v1/unexpected", False),
+        ("https://unrelated.example/v1", False),
+    ],
+)
 async def test_next_native_collector_consumes_derived_catalog_not_genesis_pin(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, api_base: str, expected: bool,
 ) -> None:
     base, catalog, settings, old_evidence, live = fixture()
+    catalog["models"]["deepseek"]["deployments"][0]["api_base"] = api_base
+    live["catalog_document"]["models"]["deepseek"]["deployments"][0]["api_base"] = api_base
+    catalog_sha = catalog_fingerprint(PlatformConfig.model_validate(catalog))
+    evidence = json.loads(old_evidence)
+    evidence["billing_contracts"][0]["catalog_sha256"] = catalog_sha
+    old_evidence = _canonical(evidence)
     resources = {"fixture.py": "4" * 64}
     dependencies = {root + "/x.py": "5" * 64 for root in (
         ".venv/lib/python3.12/site-packages", ".litellm-venv/lib/python3.12/site-packages")}
     base = replace(base, identity=replace(base.identity,
+        catalog=catalog_sha, provider_contracts=sha256(_canonical(evidence["billing_contracts"])),
         source=sha256(_canonical(resources)), resources=sha256(_canonical(resources)),
         dependencies=sha256(_canonical(dependencies)),
         configuration=sha256(_canonical(dict(base.configuration_files)))),
@@ -115,7 +133,12 @@ async def test_next_native_collector_consumes_derived_catalog_not_genesis_pin(
                 "catalog_after_sha256": base.identity.catalog, "deployment_after_sha256": "c" * 64}
     ancestry = cast(VerifiedAncestry, SimpleNamespace(observation={
         "sections": {"catalog": {"metadata": metadata}}}))
-    result = await collector.NativeLiveCollector(policy, ancestry).collect(frame)
+    live_collector = collector.NativeLiveCollector(policy, ancestry)
+    if not expected:
+        with pytest.raises(QualificationUnavailable, match="^collector_provider_changed$"):
+            await live_collector.collect(frame)
+        return
+    result = await live_collector.collect(frame)
     sections = cast(dict[str, object], result["sections"])
     section = cast(dict[str, object], sections["catalog"])
     observed = cast(dict[str, object], section["metadata"])
