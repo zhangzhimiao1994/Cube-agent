@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -31,9 +32,7 @@ from .store import (
 
 
 class _DeploymentPosix(_PosixPublication):
-    def chown(
-        self, path: str, uid: int, gid: int, *, dir_fd: int, follow_symlinks: bool
-    ) -> None: ...
+    O_DIRECTORY: int
 
 
 _posix = cast(_DeploymentPosix, os)
@@ -268,17 +267,39 @@ def prepare_lock_layout() -> None:
     import grp
 
     gid = cast(_Groups, grp).getgrnam("agent-hub").gr_gid
+    name = CONTROL_DIRECTORY.name
     with RootNamespace(CONTROL_DIRECTORY.parent).held() as parent:
         try:
-            os.mkdir(CONTROL_DIRECTORY.name, 0o750, dir_fd=parent)
-            _posix.chown(
-                CONTROL_DIRECTORY.name, 0, gid, dir_fd=parent, follow_symlinks=False
-            )
-            os.fsync(parent)
+            os.mkdir(name, 0o750, dir_fd=parent)
         except FileExistsError:
-            check_directory(
-                os.stat(CONTROL_DIRECTORY.name, dir_fd=parent, follow_symlinks=False)
+            check_directory(os.stat(name, dir_fd=parent, follow_symlinks=False))
+        else:
+            created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            fd = os.open(
+                name,
+                os.O_RDONLY | _posix.O_DIRECTORY | _posix.O_NOFOLLOW | _posix.O_CLOEXEC,
+                dir_fd=parent,
             )
+            try:
+                opened = os.fstat(fd)
+                check_directory(opened)
+                _need(stamp(opened) == stamp(created), "deployment_lock_directory_identity")
+                _posix.fchown(fd, 0, gid)
+                _posix.fchmod(fd, 0o750)
+                os.fsync(fd)
+                os.fsync(parent)
+                observed = os.fstat(fd)
+                _need(
+                    (observed.st_dev, observed.st_ino) == (opened.st_dev, opened.st_ino)
+                    and stat.S_ISDIR(observed.st_mode)
+                    and stat.S_IMODE(observed.st_mode) == 0o750
+                    and observed.st_uid == 0
+                    and observed.st_gid == gid
+                    and stamp(observed) == stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                    "deployment_lock_directory_readback",
+                )
+            finally:
+                os.close(fd)
     namespace = RootNamespace(CONTROL_DIRECTORY)
     with namespace.held() as parent:
         for name in ("issuer.lock", "identity.lock"):

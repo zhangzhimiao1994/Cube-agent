@@ -48,9 +48,10 @@ BUNDLE_FIELDS = frozenset({'schema','request','policy_base64','old_evidence_base
 
 
 class _BootstrapPosix(_PosixPublication, Protocol):
+    O_DIRECTORY: int
+
     def major(self, device: int) -> int: ...
     def minor(self, device: int) -> int: ...
-    def chown(self, path: str, uid: int, gid: int, *, dir_fd: int, follow_symlinks: bool) -> None: ...
 
 
 _posix=cast(_BootstrapPosix,os)
@@ -301,9 +302,26 @@ class _Writer:
         namespace=RootNamespace(CONTROL_DIRECTORY/name)
         with RootNamespace(CONTROL_DIRECTORY).held() as parent:
             try:
-                os.mkdir(name,0o750,dir_fd=parent); _posix.chown(name,0,gid,dir_fd=parent,follow_symlinks=False);os.fsync(parent)
+                os.mkdir(name, 0o750, dir_fd=parent)
+            except FileExistsError:
+                check_directory(os.stat(name, dir_fd=parent, follow_symlinks=False))
+            else:
+                fd = os.open(name, os.O_RDONLY | _posix.O_DIRECTORY | _posix.O_NOFOLLOW | _posix.O_CLOEXEC,
+                             dir_fd=parent)
+                try:
+                    check_directory(os.fstat(fd))
+                    _posix.fchown(fd, 0, gid)
+                    # Root hardening sets umask 077; mkdir alone would leave 0700.
+                    _posix.fchmod(fd, 0o750)
+                    os.fsync(fd)
+                    info = os.fstat(fd)
+                    _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o750
+                          and stamp(info) == stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                          'bootstrap_repository_directory')
+                finally:
+                    os.close(fd)
+                os.fsync(parent)
                 self.changes[namespace.path.as_posix()]=(None,ConfigurationNode('directory',0o750,0,gid,sha256(b'')).digest)
-            except FileExistsError: check_directory(os.stat(name,dir_fd=parent,follow_symlinks=False))
         return namespace
 
 
