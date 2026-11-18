@@ -580,6 +580,30 @@ def _repository_closure(
                 and all(ord(c) >= 32 for c in label),
                 "configuration_artifact_label",
             )
+        receipt_digest = policy.provenance_files.get("native-receipt.json")
+        if receipt_digest is not None:
+            receipt = _object(
+                _raw(value, (proof_root / (receipt_digest + ".blob")).as_posix()), 4_000_000
+            )
+            fields = ("native_source_proof", "native_metadata", "native_collection")
+            # Older receipts have none of these references. A current receipt
+            # binds all three; paths are labels, not additional filesystem roots.
+            if any(key in receipt for key in fields):
+                for key in fields:
+                    reference = receipt.get(key)
+                    _need(
+                        type(reference) is dict and set(reference) == {"path", "sha256"},
+                        "configuration_native_receipt_reference",
+                    )
+                    assert isinstance(reference, dict)
+                    label = reference["path"]
+                    _need(
+                        type(label) is str
+                        and 0 < len(label) <= 4096
+                        and all(ord(c) >= 32 for c in label),
+                        "configuration_native_receipt_reference",
+                    )
+                    required.add(_digest(reference["sha256"]))
     actual_proofs = {
         node.sha256
         for p, node in value.control.items()

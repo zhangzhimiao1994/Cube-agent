@@ -419,7 +419,7 @@ def test_control_directory_is_audited_not_ignored(
         q.assert_exact_delta(before, after, {})
 
 
-def installed_layout() -> Any:
+def installed_layout(*, native_receipt: bool = False) -> Any:
     """Match RootProofRepository's real two-subtree layout, not a flat fake."""
     import json
 
@@ -432,6 +432,16 @@ def installed_layout() -> Any:
     policy = json.loads(installation(q.project_stable(base)))
     policy["issuer_code"] = {"issuer.py": sha256(code)}
     policy["provenance_files"] = {"issuer-request.json": sha256(request)}
+    receipt_blobs: dict[str, bytes] = {}
+    if native_receipt:
+        native = {}
+        for field in ("native_source_proof", "native_metadata", "native_collection"):
+            body = _canonical({"synthetic": field})
+            receipt_blobs[sha256(body)] = body
+            native[field] = {"path": field + ".json", "sha256": sha256(body)}
+        receipt = _canonical(native)
+        receipt_blobs[sha256(receipt)] = receipt
+        policy["provenance_files"]["native-receipt.json"] = sha256(receipt)
     raw_policy = _canonical(policy)
     digest = sha256(raw_policy)
     out = add_file(
@@ -459,12 +469,37 @@ def installed_layout() -> Any:
         request,
         control=True,
     )
+    for pin, body in receipt_blobs.items():
+        path = (q.CONTROL_DIRECTORY / "proofs" / (pin + ".blob")).as_posix()
+        out = add_file(out, path, body, control=True)
     return add_file(
         out,
         (q.CONTROL_DIRECTORY / ("proofs/" + artifact_sha + ".blob")).as_posix(),
         artifact,
         control=True,
     )
+
+
+def test_pinned_native_receipt_closes_only_its_three_artifact_references() -> None:
+    q = api()
+    before = installed_layout(native_receipt=True)
+    expected = q.project_stable(snapshot())
+    assert q.project_stable(before) == expected
+
+    native = _canonical({"synthetic": "native_collection"})
+    path = (q.CONTROL_DIRECTORY / "proofs" / (sha256(native) + ".blob")).as_posix()
+    incomplete = replace(
+        before,
+        control={key: node for key, node in before.control.items() if key != path},
+        managed_contents={key: body for key, body in before.managed_contents.items() if key != path},
+    )
+    with pytest.raises(QualificationUnavailable, match="configuration_proof_closure"):
+        q.project_stable(incomplete)
+
+    unknown = _canonical({"synthetic": "unreferenced"})
+    path = (q.CONTROL_DIRECTORY / "proofs" / (sha256(unknown) + ".blob")).as_posix()
+    with pytest.raises(QualificationUnavailable, match="configuration_proof_closure"):
+        q.project_stable(add_file(before, path, unknown, control=True))
 
 
 def test_actual_rootproof_repository_code_and_proofs_layout_has_closed_inventory() -> (
