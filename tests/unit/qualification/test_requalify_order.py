@@ -15,8 +15,8 @@ from uuid import UUID
 
 import pytest
 
+from agent_hub.qualification import issuance, requalify_service
 from agent_hub.qualification import postgres_ex as pgmod
-from agent_hub.qualification import requalify_service
 from agent_hub.qualification.issuance import IssuanceLedger
 from agent_hub.qualification.lifecycle import (
     QualificationUnavailable,
@@ -459,6 +459,7 @@ async def test_new_mutation_after_target_fs_cas_uses_exact_target_negative_bindi
             return now.astimezone(tz)
 
     monkeypatch.setattr(api, 'datetime', Clock)
+    monkeypatch.setattr(issuance, 'datetime', Clock)
     world.crash_after_active = True
     with pytest.raises(Crash):
         await world.run()
@@ -477,7 +478,87 @@ async def test_new_mutation_after_target_fs_cas_uses_exact_target_negative_bindi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('phase', ['RESULT_SAVED', 'PREPARED'])
+@pytest.mark.parametrize("result_age", [24, 31])
+async def test_fresh_requalification_publishes_directly_and_expired_result_stays_negative(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch, result_age: int,
+) -> None:
+    world = World(api, monkeypatch)
+    now = datetime.now(UTC)
+    clock = SimpleNamespace(now=lambda _tz: now)
+    monkeypatch.setattr(api, "datetime", clock)
+    monkeypatch.setattr(issuance, "datetime", clock)
+    save = world.io.save_result
+    write = world.io.write_issuance
+
+    def timed_save(operation_id: str, raw: bytes) -> None:
+        nonlocal now
+        save(operation_id, raw)
+        now += timedelta(seconds=result_age)
+
+    def timed_write(raw: bytes) -> None:
+        nonlocal now
+        write(raw)
+        if _object(raw, 65536)["phase"] == "RESULT_SAVED":
+            now += timedelta(seconds=12)
+
+    monkeypatch.setattr(world.io, "save_result", timed_save)
+    monkeypatch.setattr(world.io, "write_issuance", timed_write)
+    expected = world.io.current()
+    outcome = await world.run()
+    phases = [_object(raw, 65536)["phase"] for raw in world.io.issuance_audit]
+    assert len(world.renders) == 1
+    if result_age <= 30:
+        assert outcome == "COMMITTED" and phases == ["CLAIMED", "PREPARED", "COMPLETED"]
+        assert world.io.current() != expected and "pg-commit" in world.events
+    else:
+        assert outcome == "ABORTED_STALE_NO_REISSUE" and phases == ["CLAIMED", "ABORTED"]
+        assert world.io.current() == expected and "pg-commit" not in world.events
+        assert world.control["state"] == "REQUALIFICATION_REQUIRED"
+        assert _object(world.identity, 16384)["state"] == "REQUALIFICATION_REQUIRED"
+
+
+@pytest.mark.asyncio
+async def test_requalification_replays_abort_audit_before_considering_saved_result(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = World(api, monkeypatch)
+    now = datetime.now(UTC)
+    clock = SimpleNamespace(now=lambda _tz: now)
+    monkeypatch.setattr(api, "datetime", clock)
+    monkeypatch.setattr(issuance, "datetime", clock)
+    save = world.io.save_result
+
+    def slow_save(operation_id: str, raw: bytes) -> None:
+        nonlocal now
+        save(operation_id, raw)
+        now += timedelta(seconds=31)
+
+    write = world.io.write_issuance
+
+    def crash_after_abort_audit(raw: bytes) -> None:
+        if _object(raw, 65536)["phase"] == "ABORTED":
+            world.io.issuance_audit.append(raw)
+            raise Crash("before aborted head replacement")
+        write(raw)
+
+    with monkeypatch.context() as crash:
+        crash.setattr(world.io, "save_result", slow_save)
+        crash.setattr(world.io, "write_issuance", crash_after_abort_audit)
+        with pytest.raises(Crash, match="aborted head"):
+            await world.run()
+
+    ledger = IssuanceLedger(world.io, max_lifetime_seconds=21600)
+    head, claim = ledger._head()
+    assert head["phase"] == "CLAIMED"
+    now -= timedelta(seconds=15)
+    assert await world.run(recover_only=True) == "ABORTED_STALE_NO_REISSUE"
+    assert ledger._head()[0]["phase"] == "ABORTED" and ledger._head()[1] == claim
+    assert world.io.current() == claim.expected_manifest
+    assert world.renders == [claim.operation_id] and "pg-commit" not in world.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['CLAIMED', 'PREPARED'])
 async def test_saved_result_with_requal_db_rejects_new_session_without_reactivation(
     api: ModuleType, monkeypatch: pytest.MonkeyPatch, phase: str,
 ) -> None:
@@ -491,7 +572,7 @@ async def test_saved_result_with_requal_db_rejects_new_session_without_reactivat
     async def stop_commit(self: Any, **kwargs: object) -> object:
         raise Crash('before activation')
 
-    if phase == 'RESULT_SAVED':
+    if phase == 'CLAIMED':
         monkeypatch.setattr(api, '_publication', stop_publication)
     else:
         monkeypatch.setattr(api.RootPostgresEX, 'commit', stop_commit)
@@ -500,12 +581,13 @@ async def test_saved_result_with_requal_db_rejects_new_session_without_reactivat
     ledger = IssuanceLedger(world.io, max_lifetime_seconds=21600)
     head, claim = ledger._head()
     assert head['phase'] == phase and claim is not None
-    result = ledger.load_result()
+    result = world.io.read_result(claim.operation_id)
+    assert result is not None
     monkeypatch.setattr(api, '_publication', original_publication)
     monkeypatch.setattr(api.RootPostgresEX, 'commit', original_commit)
     with pytest.raises(QualificationUnavailable, match='saved_context_changed'):
         await world.run(recover_only=True)
-    assert ledger._head()[1] == claim and ledger.load_result() == result
+    assert ledger._head()[1] == claim and world.io.read_result(claim.operation_id) == result
     assert len(world.renders) == 1 and world.spawns == 2
     assert 'pg-commit' not in world.events and 'fs-active' not in world.events
     assert world.control['state'] == 'REQUALIFICATION_REQUIRED'

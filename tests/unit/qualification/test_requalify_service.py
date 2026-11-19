@@ -13,6 +13,7 @@ from typing import Self, cast
 
 import pytest
 
+from agent_hub.qualification import issuance
 from agent_hub.qualification.issuance import IssuanceLedger
 from agent_hub.qualification.lifecycle import (
     PublicationPlan,
@@ -91,6 +92,7 @@ class MemoryIO:
     def __init__(self, current: bytes, evidence: bytes) -> None:
         self.current_raw = current
         self.head: bytes | None = None
+        self.issuance_audit: list[bytes] = []
         self.journal_raw: bytes | None = None
         self.results: dict[str, bytes] = {}
         self.evidence_rows = {sha256(evidence): evidence}
@@ -111,7 +113,11 @@ class MemoryIO:
         return self.head
 
     def write_issuance(self, raw: bytes) -> None:
+        self.issuance_audit.append(raw)
         self.head = raw
+
+    def has_issuance_audit(self, raw: bytes) -> bool:
+        return raw in self.issuance_audit
 
     def save_result(self, operation_id: str, raw: bytes) -> None:
         assert operation_id not in self.results
@@ -174,7 +180,9 @@ async def test_active_prepared_renewal_requires_matching_identity_before_mainten
     )
     evidence = {**_object(world.old_evidence, 131072), "valid_until": claim.valid_until.isoformat()}
     raw_evidence = _canonical(evidence)
-    result = {"status": "EVIDENCE_RENDERED_NOT_INSTALLED", "blockers": [], "records": {"evidence": evidence}}
+    result: dict[str, object] = {
+        "status": "EVIDENCE_RENDERED_NOT_INSTALLED", "blockers": [], "records": {"evidence": evidence},
+    }
     if problem == "malformed_context":
         result["requalification_context"] = None
     ledger.save_result(claim, result)
@@ -302,7 +310,9 @@ async def test_committed_prior_operation_is_settled_before_later_settings_requal
     qualification = api()
     world = World(qualification, monkeypatch)
     now = datetime.now(UTC)
-    monkeypatch.setattr(qualification, "datetime", SimpleNamespace(now=lambda _tz: now))
+    clock = SimpleNamespace(now=lambda _tz: now)
+    monkeypatch.setattr(qualification, "datetime", clock)
+    monkeypatch.setattr(issuance, "datetime", clock)
     world.crash_after_commit = True
     with pytest.raises(Crash):
         await world.run()

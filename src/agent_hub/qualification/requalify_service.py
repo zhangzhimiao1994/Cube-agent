@@ -358,6 +358,11 @@ async def _transition(io: RootPublicationIO, store: RootFileStore, pg: RootPostg
                  and io.current() == _decode(head['next_manifest']))
     publisher.recover()
     if not published:
+        pending = ledger.preview_unrecorded_result()
+        if pending is not None and pending.abort_recorded:
+            # Preserve a durable stale decision if the head write was interrupted.
+            ledger.abort_unrecorded_result(pending.claim, pending.digest)
+            return 'ABORTED_STALE_NO_REISSUE'
         status = ledger.recover()
         if status in {'HELD_UNKNOWN', 'ABORTED', 'COMPLETED_NO_REISSUE'}:
             return status
@@ -379,6 +384,7 @@ async def _transition(io: RootPublicationIO, store: RootFileStore, pg: RootPostg
                'negative_identity_base64': base64.b64encode(negative_identity).decode()}
     writer = _writer(io)
     writer.put(store.evidence, 'review-qualification-policy-' + plan.policy_sha256 + '.json', plan.policy_raw)
+    unrecorded: tuple[Claim, str, int] | None = None
     if resume:
         assert claim is not None
         result = ledger.load_result()
@@ -400,17 +406,29 @@ async def _transition(io: RootPublicationIO, store: RootFileStore, pg: RootPostg
         try:
             result = _render(ancestry, policy, claim, pg.live, package_sha)
             result['requalification_context'] = context
-            ledger.save_result(claim, result)
+            digest = ledger.save_result(claim, result, record_saved_phase=False)
         except Exception:  # noqa: BLE001 - Never leak renderer/private proof diagnostics.
             ledger.recover()  # No durable result -> HELD_UNKNOWN, no second render.
             raise QualificationUnavailable('requalification_renderer_unknown') from None
+        unrecorded = (claim, digest, policy.observation_max_age_seconds)
     assert claim is not None
     writer.operation_id = claim.operation_id
-    publication = _publication(expected, claim, plan, result, old_evidence, published=published)
+    try:
+        publication = _publication(expected, claim, plan, result, old_evidence, published=published)
+    except QualificationUnavailable as error:
+        if unrecorded is None or error.args != ('requalification_observation_stale',):
+            raise
+        ledger.abort_unrecorded_result(claim, unrecorded[1])
+        return 'ABORTED_STALE_NO_REISSUE'
     if published:
         _need(io.current() == publication.next_manifest, 'requalification_recovery_manifest')
     else:
-        ledger.prepare_publish(publication)
+        # The result itself is already durable. Recheck the exact saved digest
+        # and current time immediately before the single PREPARED ledger write.
+        if not ledger.prepare_publish(publication, unrecorded=unrecorded):
+            assert unrecorded is not None
+            ledger.abort_unrecorded_result(claim, unrecorded[1])
+            return 'ABORTED_STALE_NO_REISSUE'
         publisher.commit(publication, operation_id=claim.operation_id)
     await pg.probe()
     _need(_identity_bytes(store) == negative_identity, 'requalification_negative_changed')
