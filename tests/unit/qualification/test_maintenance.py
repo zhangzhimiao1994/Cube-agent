@@ -147,15 +147,15 @@ async def test_slow_result_save_does_not_extend_publication_window(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("observed_age", "bookkeeping_seconds", "outcome"),
-    [(23, 15, "COMMITTED"), (31, 1, "ABORTED_STALE_NO_REISSUE"),
-     (23, 21600, "ABORTED_STALE_NO_REISSUE"), (23, 1, "CHANGED_RESULT")],
+    ("reconcile_seconds", "prepare_delay", "outcome"),
+    [(3, 0, "COMMITTED"), (8, 0, "ABORTED_STALE_NO_REISSUE"),
+     (3, 8, "ABORTED_STALE_NO_REISSUE"), (3, 0, "CHANGED_RESULT")],
 )
-async def test_pending_result_recovery_checks_freshness_before_bookkeeping(
+async def test_pending_result_recovery_prepares_original_only_while_fresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    observed_age: int, bookkeeping_seconds: int, outcome: str,
+    reconcile_seconds: int, prepare_delay: int, outcome: str,
 ) -> None:
-    from agent_hub.qualification import maintenance
+    from agent_hub.qualification import issuance, maintenance
     from agent_hub.qualification.issuance import IssuanceLedger
     from agent_hub.qualification.lifecycle import QualificationUnavailable, parse_manifest
 
@@ -174,44 +174,55 @@ async def test_pending_result_recovery_checks_freshness_before_bookkeeping(
                            "records": {"evidence": record}}})
     # The original worker fsynced the result and died before writing RESULT_SAVED.
     io.save_result(claim.operation_id, raw)
-    now = issued_at + timedelta(seconds=observed_age)
+    now = issued_at + timedelta(seconds=23)
     write = io.write_issuance
+    phases: list[str] = []
 
     def slow_write(raw_head: bytes) -> None:
         nonlocal now
         write(raw_head)
-        if json.loads(raw_head)["phase"] == "RESULT_SAVED":
-            now += timedelta(seconds=bookkeeping_seconds)
+        phase = json.loads(raw_head)["phase"]
+        phases.append(phase)
+        if phase == "RESULT_SAVED" and not prepare_delay:
+            now += timedelta(seconds=15)
 
-    async def reconcile(held: IdentityFrame) -> None:
+    frame = service.frame
+
+    @asynccontextmanager
+    async def reconciled_frame() -> AsyncIterator[IdentityFrame]:
         nonlocal now
-        assert held.epoch == claim.epoch and events[-1] == "SH-enter"
-        events.append("reconcile")
-        now += timedelta(seconds=8)
-        if outcome == "CHANGED_RESULT":
-            altered = json.loads(raw)
-            altered["result"]["diagnostic"] = "a different envelope with the same evidence"
-            original_read = io.read_result
-            monkeypatch.setattr(io, "read_result", lambda op: wire(altered)
-                                if op == claim.operation_id else original_read(op))
+        async with frame() as held:
+            assert held.epoch == claim.epoch and events[-1] == "SH-enter"
+            events.append("reconcile")
+            now += timedelta(seconds=reconcile_seconds)
+            yield held
 
-    service.reconcile_files = reconcile
+    service.frame = reconciled_frame
     monkeypatch.setattr(io, "write_issuance", slow_write)
     monkeypatch.setattr(maintenance, "datetime", SimpleNamespace(now=lambda _tz: now))
+    monkeypatch.setattr(issuance, "datetime", SimpleNamespace(
+        now=lambda _tz: now + timedelta(seconds=prepare_delay),
+    ))
     if outcome == "CHANGED_RESULT":
-        with pytest.raises(QualificationUnavailable, match="maintenance_recovery_result_changed"):
+        altered = json.loads(raw)
+        altered["result"]["diagnostic"] = "a different envelope with the same evidence"
+        reads = iter((raw, wire(altered)))
+        monkeypatch.setattr(io, "read_result", lambda _op: next(reads))
+        with pytest.raises(QualificationUnavailable, match="issuance_result_digest"):
             await service.run(recover_only=True)
-        assert io.current() == before and io.journal() is None and issuer.calls == 0
+        assert io.current() == before and io.journal() is None and issuer.calls == 0 and not phases
         return
     assert await service.run(recover_only=True) == outcome
     assert events == ["SH-enter", "reconcile", "SH-exit"] and issuer.calls == 0
     assert io.read_result(claim.operation_id) == raw
     if outcome == "COMMITTED":
+        assert phases == ["PREPARED", "COMPLETED"]
         current = parse_manifest(io.current())
         assert current.generation == parse_manifest(before).generation + 1
         assert current.issued_at == claim.issued_at and current.valid_until == claim.valid_until
         assert json.loads(cast(bytes, io.head))["phase"] == "COMPLETED"
     else:
+        assert phases == ["RESULT_SAVED", "ABORTED"]
         assert io.current() == before and io.journal() is None
         assert json.loads(cast(bytes, io.head))["reason"] == "result_stale"
 

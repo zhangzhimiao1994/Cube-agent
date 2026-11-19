@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Protocol, cast
 from uuid import uuid4
 
@@ -253,21 +253,39 @@ class IssuanceLedger:
         if self.io.issuance() is None:
             return None
         head, claim = self._head()
-        if head["phase"] not in {"CLAIMED", "HELD_UNKNOWN"}:
+        if (head["phase"] not in {"CLAIMED", "HELD_UNKNOWN"}
+                or head["result_sha256"] is not None or head["next_manifest"] is not None):
             return None
         raw = self.io.read_result(claim.operation_id)
         if raw is None:
             return None
         return claim, sha256(raw), self._result(raw, claim)
 
-    def prepare_publish(self, plan: PublicationPlan) -> None:
+    def prepare_publish(
+        self, plan: PublicationPlan, *,
+        unrecorded: tuple[Claim, str, int] | None = None,
+    ) -> bool:
+        """Return False without writing if the recovered result became stale."""
         head, claim = self._head()
-        _need(head["phase"] == "RESULT_SAVED", "issuance_not_result_saved")
+        if unrecorded is None:
+            _need(head["phase"] == "RESULT_SAVED", "issuance_not_result_saved")
+        else:
+            original, digest, max_age = unrecorded
+            _need(head["phase"] in {"CLAIMED", "HELD_UNKNOWN"} and original == claim
+                  and head["result_sha256"] is None and head["next_manifest"] is None,
+                  "issuance_claim_changed")
         _need(plan.expected_manifest == claim.expected_manifest
               and plan.expected_manifest_sha256 == claim.expected_manifest_sha256
               and self.io.current() == claim.expected_manifest, "issuance_plan_current")
         self._publication_idle()
-        result = self.load_result()
+        if unrecorded is None:
+            result = self.load_result()
+        else:
+            raw = self.io.read_result(claim.operation_id)
+            _need(raw is not None and sha256(raw) == digest, "issuance_result_digest")
+            assert raw is not None
+            result = self._result(raw, claim)
+            head.update(result_sha256=digest, reason=None)
         records = cast(dict[str, object], result["records"])
         _need(plan.evidence == _canonical(records["evidence"]), "issuance_plan_evidence")
         following = parse_manifest(plan.next_manifest)
@@ -278,7 +296,13 @@ class IssuanceLedger:
               and following.evidence_sha256 == sha256(plan.evidence), "issuance_plan_binding")
         head.update(phase="PREPARED", next_manifest=_encode(plan.next_manifest),
                     evidence_sha256=sha256(plan.evidence))
+        if unrecorded is not None:
+            now = datetime.now(UTC)
+            if not (0 <= (now - claim.issued_at).total_seconds() <= max_age
+                    and now < claim.valid_until):
+                return False
         self._write(head)
+        return True
 
     def complete(self) -> None:
         head, claim = self._head()

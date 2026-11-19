@@ -10,14 +10,15 @@ import argparse
 import asyncio
 import json
 import shlex
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from .collector import NativeLiveCollector, root_identity_frame
+from .collector import NativeLiveCollector, PGIdentityFrame, root_identity_frame
 from .issuer import OnlineIssuer
 from .lifecycle import QualificationUnavailable, _need
 from .maintenance import MaintenanceService
@@ -106,9 +107,13 @@ async def maintain(*, recover_only: bool = False) -> str:
         try:
             sessions = async_sessionmaker(engine, expire_on_commit=False)
             ancestry = OriginalChainVerifier(RootProofRepository(policy), policy).verify_installed()
-            service = MaintenanceService(io, policy, digest, lambda: root_identity_frame(store, sessions),
-                NativeLiveCollector(policy, ancestry), OnlineIssuer(ancestry, policy),
-                reconcile_files=io.recover_replacements)
+            @asynccontextmanager
+            async def held_frame() -> AsyncIterator[PGIdentityFrame]:
+                async with root_identity_frame(store,sessions) as frame:
+                    await io.recover_replacements(frame)
+                    yield frame
+            service = MaintenanceService(io, policy, digest, held_frame,
+                NativeLiveCollector(policy, ancestry), OnlineIssuer(ancestry, policy))
             return await service.run(recover_only=recover_only)
         finally:
             await engine.dispose()
