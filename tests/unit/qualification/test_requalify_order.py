@@ -7,7 +7,7 @@ import json
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from types import ModuleType, SimpleNamespace
 from typing import Any, Self, cast
@@ -573,6 +573,14 @@ async def test_requalification_verifies_renderer_chain_before_claim(
 ) -> None:
     original_render = api._render
     world = World(api, monkeypatch)
+
+    @dataclass(frozen=True)
+    class ModeEvidence:
+        mode: str
+
+    proof_inputs = cast(dict[str, Any], world.ancestry.proofs)
+    proof_inputs['native']['mode_evidence'] = ModeEvidence('direct')
+    proof_inputs['additional'] = {'verified': True}
     world.live['system_settings'] = copy.deepcopy(world.settings)
     world.live['catalog_version'] += 1
     world.live['catalog_document']['models']['deepseek']['deployments'][0]['max_output_tokens'] -= 1
@@ -623,6 +631,8 @@ async def test_requalification_verifies_renderer_chain_before_claim(
         verified = copy.deepcopy(world.ancestry.proofs)
         returned = proofs(request, source, artifacts)
         assert returned == verified
+        assert type(returned['native']['mode_evidence']) is ModeEvidence
+        assert list(returned) == list(verified)
         returned['native']['verified'] = False
         assert proofs(request, source, artifacts) == world.ancestry.proofs == verified
         changed: tuple[tuple[dict[str, Any], dict[str, Any], dict[str, str]], ...] = (

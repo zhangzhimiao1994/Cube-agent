@@ -12,6 +12,7 @@ import base64
 import json
 import os
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -283,7 +284,7 @@ class _RenderProofs:
     request: bytes
     source: bytes
     coverage: bytes
-    proofs: bytes
+    proofs: dict[str, Any]
 
 
 def _proof_request(request: Mapping[str, Any]) -> bytes:
@@ -295,8 +296,9 @@ def _prepare_render_proofs(ancestry: VerifiedAncestry) -> _RenderProofs:
     request = dict(ancestry.request)
     source, _review, proofs = ancestry.normal.chain(request, ancestry.original)
     _need(source == ancestry.source and proofs == ancestry.proofs, 'requalification_native_changed')
+    # The renderer checks the concrete type of each native mode evidence record.
     return _RenderProofs(_proof_request(request), _canonical(source),
-                         _canonical(ancestry.normal.mapping(proofs)), _canonical(proofs))
+                         _canonical(ancestry.normal.mapping(proofs)), deepcopy(proofs))
 
 
 def _render(ancestry: VerifiedAncestry, policy: InstallationPolicy, claim: Claim,
@@ -324,7 +326,7 @@ def _render(ancestry: VerifiedAncestry, policy: InstallationPolicy, claim: Claim
               and _canonical(source) == prepared.source and paths == artifacts == req.get('artifacts')
               and _canonical(req.get('coverage')) == prepared.coverage,
               'requalification_native_changed')
-        return cast(dict[str, Any], json.loads(prepared.proofs))
+        return deepcopy(prepared.proofs)
 
     namespace = dict(vars(original), _issuance_proofs=proofs,
                      read_pin=lambda spec: normal.value(spec, artifacts, original))
