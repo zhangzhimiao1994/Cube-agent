@@ -149,7 +149,8 @@ async def test_slow_result_save_does_not_extend_publication_window(
 @pytest.mark.parametrize(
     ("reconcile_seconds", "prepare_delay", "outcome"),
     [(3, 0, "COMMITTED"), (8, 0, "ABORTED_STALE_NO_REISSUE"),
-     (3, 8, "ABORTED_STALE_NO_REISSUE"), (3, 0, "CHANGED_RESULT")],
+     (3, 8, "ABORTED_STALE_NO_REISSUE"), (3, 0, "CHANGED_RESULT"),
+     (3, 8, "CHANGED_RESULT"), (8, 0, "ABORT_CRASH"), (8, 0, "AUDIT_CRASH")],
 )
 async def test_pending_result_recovery_prepares_original_only_while_fresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -180,11 +181,17 @@ async def test_pending_result_recovery_prepares_original_only_while_fresh(
 
     def slow_write(raw_head: bytes) -> None:
         nonlocal now
-        write(raw_head)
         phase = json.loads(raw_head)["phase"]
+        if phase == "ABORTED" and outcome == "AUDIT_CRASH" and not phases:
+            (io.path / "audit-abort-before-replacement").write_bytes(raw_head)
+            phases.append("ABORT_AUDIT")
+            raise RuntimeError("worker stopped before replacing the head")
+        write(raw_head)
         phases.append(phase)
         if phase == "RESULT_SAVED" and not prepare_delay:
             now += timedelta(seconds=15)
+        if phase == "ABORTED" and outcome == "ABORT_CRASH":
+            raise RuntimeError("worker stopped after the stale head was made durable")
 
     frame = service.frame
 
@@ -206,11 +213,26 @@ async def test_pending_result_recovery_prepares_original_only_while_fresh(
     if outcome == "CHANGED_RESULT":
         altered = json.loads(raw)
         altered["result"]["diagnostic"] = "a different envelope with the same evidence"
-        reads = iter((raw, wire(altered)))
+        reads = iter([raw] * (2 if prepare_delay else 1) + [wire(altered)])
         monkeypatch.setattr(io, "read_result", lambda _op: next(reads))
         with pytest.raises(QualificationUnavailable, match="issuance_result_digest"):
             await service.run(recover_only=True)
         assert io.current() == before and io.journal() is None and issuer.calls == 0 and not phases
+        return
+    if outcome in {"ABORT_CRASH", "AUDIT_CRASH"}:
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            await service.run(recover_only=True)
+        now = issued_at + timedelta(seconds=26)
+        service.frame = frame
+        if outcome == "AUDIT_CRASH":
+            assert json.loads(cast(bytes, io.head))["phase"] == "CLAIMED"
+            assert await service.run(recover_only=True) == "ABORTED_STALE_NO_REISSUE"
+            assert phases == ["ABORT_AUDIT", "ABORTED"]
+        else:
+            assert await service.run(recover_only=True) == "ABORTED"
+            assert phases == ["ABORTED"]
+        assert io.current() == before and io.journal() is None
+        assert issuer.calls == 0 and io.read_result(claim.operation_id) == raw
         return
     assert await service.run(recover_only=True) == outcome
     assert events == ["SH-enter", "reconcile", "SH-exit"] and issuer.calls == 0
@@ -222,7 +244,7 @@ async def test_pending_result_recovery_prepares_original_only_while_fresh(
         assert current.issued_at == claim.issued_at and current.valid_until == claim.valid_until
         assert json.loads(cast(bytes, io.head))["phase"] == "COMPLETED"
     else:
-        assert phases == ["RESULT_SAVED", "ABORTED"]
+        assert phases == ["ABORTED"]
         assert io.current() == before and io.journal() is None
         assert json.loads(cast(bytes, io.head))["reason"] == "result_stale"
 

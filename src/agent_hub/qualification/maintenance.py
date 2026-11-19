@@ -66,7 +66,7 @@ class MaintenanceService:
         pending = ledger.preview_unrecorded_result()
         if pending is None:
             return None
-        claim, digest, result = pending
+        claim = pending.claim
         if (claim.policy_sha256 != self.policy_sha256 or claim.epoch != held.epoch
                 or claim.expected_manifest != self.io.current()):
             return None
@@ -74,15 +74,13 @@ class MaintenanceService:
         old_evidence = self.io.evidence(current.evidence_sha256)
         max_age = self.policy.observation_max_age_seconds
         now = datetime.now(UTC)
-        if 0 <= (now-claim.issued_at).total_seconds() <= max_age and now < claim.valid_until:
-            plan = self._plan(claim, old_evidence, result, now)
-            if ledger.prepare_publish(plan, unrecorded=(claim, digest, max_age)):
+        if (not pending.abort_recorded and 0 <= (now-claim.issued_at).total_seconds() <= max_age
+                and now < claim.valid_until):
+            plan = self._plan(claim, old_evidence, pending.result, now)
+            if ledger.prepare_publish(plan, unrecorded=(claim, pending.digest, max_age)):
                 return claim, plan, old_evidence
         # A later wall-clock rollback cannot authorize a result already refused.
-        _need(ledger.recover() == "RESULT_RECOVERED_NO_REISSUE", "maintenance_recovery_result_changed")
-        head, recovered = ledger._head()
-        _need(recovered == claim and head["result_sha256"] == digest, "maintenance_recovery_result_changed")
-        ledger.abort_unpublished("result_stale")
+        ledger.abort_unrecorded_result(claim, pending.digest)
         return "ABORTED_STALE_NO_REISSUE"
 
     def _finish(

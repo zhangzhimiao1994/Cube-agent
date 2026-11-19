@@ -34,6 +34,7 @@ _PHASES = frozenset(
 class IssuanceIO(Protocol):
     def issuance(self) -> bytes | None: ...
     def write_issuance(self, raw: bytes) -> None: ...
+    def has_issuance_audit(self, raw: bytes) -> bool: ...
     def save_result(self, operation_id: str, raw: bytes) -> None: ...
     def read_result(self, operation_id: str) -> bytes | None: ...
     def current(self) -> bytes: ...
@@ -92,6 +93,14 @@ class Claim:
     @property
     def claim_sha256(self) -> str:
         return sha256(_canonical(self.document()))
+
+
+@dataclass(frozen=True, slots=True)
+class UnrecordedResult:
+    claim: Claim
+    digest: str
+    result: dict[str, object]
+    abort_recorded: bool
 
 
 class IssuanceLedger:
@@ -248,7 +257,11 @@ class IssuanceLedger:
               "issuance_result_digest")
         return self._result(cast(bytes, raw), claim)
 
-    def preview_unrecorded_result(self) -> tuple[Claim, str, dict[str, object]] | None:
+    @staticmethod
+    def _stale_head(head: dict[str, object], digest: str) -> dict[str, object]:
+        return {**head, "phase": "ABORTED", "result_sha256": digest, "reason": "result_stale"}
+
+    def preview_unrecorded_result(self) -> UnrecordedResult | None:
         """Read original result bytes before recovery writes their ledger head."""
         if self.io.issuance() is None:
             return None
@@ -259,7 +272,21 @@ class IssuanceLedger:
         raw = self.io.read_result(claim.operation_id)
         if raw is None:
             return None
-        return claim, sha256(raw), self._result(raw, claim)
+        digest = sha256(raw)
+        result = self._result(raw, claim)
+        aborted = self.io.has_issuance_audit(_canonical(self._stale_head(head, digest)))
+        return UnrecordedResult(claim, digest, result, aborted)
+
+    def _match_unrecorded_result(
+        self, head: dict[str, object], claim: Claim, original: Claim, digest: str,
+    ) -> dict[str, object]:
+        _need(head["phase"] in {"CLAIMED", "HELD_UNKNOWN"} and original == claim
+              and head["result_sha256"] is None and head["next_manifest"] is None,
+              "issuance_claim_changed")
+        raw = self.io.read_result(claim.operation_id)
+        _need(raw is not None and sha256(raw) == digest, "issuance_result_digest")
+        assert raw is not None
+        return self._result(raw, claim)
 
     def prepare_publish(
         self, plan: PublicationPlan, *,
@@ -269,11 +296,6 @@ class IssuanceLedger:
         head, claim = self._head()
         if unrecorded is None:
             _need(head["phase"] == "RESULT_SAVED", "issuance_not_result_saved")
-        else:
-            original, digest, max_age = unrecorded
-            _need(head["phase"] in {"CLAIMED", "HELD_UNKNOWN"} and original == claim
-                  and head["result_sha256"] is None and head["next_manifest"] is None,
-                  "issuance_claim_changed")
         _need(plan.expected_manifest == claim.expected_manifest
               and plan.expected_manifest_sha256 == claim.expected_manifest_sha256
               and self.io.current() == claim.expected_manifest, "issuance_plan_current")
@@ -281,10 +303,10 @@ class IssuanceLedger:
         if unrecorded is None:
             result = self.load_result()
         else:
-            raw = self.io.read_result(claim.operation_id)
-            _need(raw is not None and sha256(raw) == digest, "issuance_result_digest")
-            assert raw is not None
-            result = self._result(raw, claim)
+            original, digest, max_age = unrecorded
+            result = self._match_unrecorded_result(head, claim, original, digest)
+            if self.io.has_issuance_audit(_canonical(self._stale_head(head, digest))):
+                return False
             head.update(result_sha256=digest, reason=None)
         records = cast(dict[str, object], result["records"])
         _need(plan.evidence == _canonical(records["evidence"]), "issuance_plan_evidence")
@@ -303,6 +325,14 @@ class IssuanceLedger:
                 return False
         self._write(head)
         return True
+
+    def abort_unrecorded_result(self, original: Claim, digest: str) -> None:
+        """Bind the stale decision and result digest in one durable head."""
+        head, claim = self._head()
+        self._match_unrecorded_result(head, claim, original, digest)
+        _need(self.io.current() == claim.expected_manifest, "issuance_current_changed")
+        self._publication_idle()
+        self._write(self._stale_head(head, digest))
 
     def complete(self) -> None:
         head, claim = self._head()

@@ -527,6 +527,11 @@ class RootPublicationIO:
     def issuance(self) -> bytes | None:
         return self._optional_control("issuance.json")
 
+    def has_issuance_audit(self, raw: bytes) -> bool:
+        saved = self._optional_control("issuance-audit-" + sha256(raw) + ".json")
+        _need(saved is None or saved == raw, "issuance_audit_digest")
+        return saved is not None
+
     def write_issuance(self, raw: bytes) -> None:
         self._require_issuer()
         _object(raw, MAX_JOURNAL)

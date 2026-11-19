@@ -217,6 +217,10 @@ class CycleIO:
         self.audit.append(raw)
         self.head = raw
 
+    def has_issuance_audit(self, raw: bytes) -> bool:
+        assert self.in_frame
+        return raw in self.audit
+
     def save_result(self, operation_id: str, raw: bytes) -> None:
         assert self.in_frame and operation_id not in self.results
         self.results[operation_id] = raw

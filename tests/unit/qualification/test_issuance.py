@@ -41,6 +41,9 @@ class Disk:
             f.write(raw)
         self.head = raw
 
+    def has_issuance_audit(self, raw: bytes) -> bool:
+        return any(path.read_bytes() == raw for path in self.path.glob("audit-*"))
+
     def save_result(self, operation_id: str, raw: bytes) -> None:
         with (self.path / operation_id).open("xb") as f:
             f.write(raw)
