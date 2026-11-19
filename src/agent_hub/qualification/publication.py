@@ -249,7 +249,7 @@ class RootPublicationIO:
 
     def _replacement_census(
         self, owned: tuple[object, ...], *, source_namespace: str | None = None
-    ) -> None:
+    ) -> object:
         from .replacement import DurableReplacement
 
         # A bound engine just validated its own temporaries. The bootstrap
@@ -265,7 +265,7 @@ class RootPublicationIO:
         previous = self._replacement_owned
         self._replacement_owned = tuple(combined)
         try:
-            self._configuration_snapshot()
+            return self._configuration_snapshot()
         finally:
             self._replacement_owned = previous
 
@@ -282,7 +282,7 @@ class RootPublicationIO:
             )
         return self._replacement_engines[namespace]
 
-    def _configuration_delta(self, before: object, namespace: RootNamespace, name: str, raw: bytes) -> None:
+    def _configuration_delta(self, before: object, namespace: RootNamespace, name: str, raw: bytes) -> object:
         from .configuration import ConfigurationNode, ConfigurationSnapshot, assert_exact_delta
         _need(isinstance(before, ConfigurationSnapshot), 'publication_configuration_snapshot')
         assert isinstance(before, ConfigurationSnapshot)
@@ -292,6 +292,7 @@ class RootPublicationIO:
         old = {**before.configuration, **before.control, **before.units}.get(path)
         expected = ConfigurationNode('regular',0o640,0,after.managed_gid,sha256(raw))
         assert_exact_delta(before, after, changes={path:(None if old is None else old.digest,expected.digest)})
+        return after
 
     async def __aenter__(self) -> Self:
         _need(self._issuer_lease is None, "issuer_lock_reentered")
@@ -404,7 +405,7 @@ class RootPublicationIO:
 
     def _write_once(
         self, namespace: RootNamespace, name: str, raw: bytes, *, audit: bool = False
-    ) -> None:
+    ) -> object:
         self._require_issuer()
         _name(name)
         _need(0 < len(raw) <= 131072, "publication_size")
@@ -443,13 +444,24 @@ class RootPublicationIO:
                 if fd >= 0:
                     os.close(fd)
             os.fsync(parent)
-        self._configuration_delta(configuration_before, namespace, name, raw)
+        return self._configuration_delta(configuration_before, namespace, name, raw)
 
     def _replace(
-        self, namespace: RootNamespace, name: str, raw: bytes, *, expected: bytes | None
+        self, namespace: RootNamespace, name: str, raw: bytes, *,
+        expected: bytes | None, after_audit: object | None = None,
     ) -> None:
         self._require_issuer()
-        configuration_before = self._configuration_snapshot()
+        configuration_before = (
+            self._configuration_snapshot() if after_audit is None else after_audit
+        )
+
+        def verify_audit_continuity(live: object) -> None:
+            # Reuse the engine's pre-mutation census as the final delta baseline
+            # only after it agrees with the adjacent audit write's postcheck.
+            nonlocal configuration_before
+            _need(live == after_audit, 'replacement_publication_baseline_changed')
+            configuration_before = live
+
         from .replacement import DurableReplacement
         from .replacement_io import assert_replacement_delta
         _need(namespace.path==self._store.control.path,'publication_replace_namespace')
@@ -465,7 +477,10 @@ class RootPublicationIO:
             operation=cast(str,_journal(cast(bytes,journal))['operation_id'])
         engine=self._replacement_engine('control')
         assert isinstance(engine,DurableReplacement)
-        intent=engine.replace(operation,'control:'+name,expected,raw)
+        intent=engine.replace(
+            operation,'control:'+name,expected,raw,
+            verify_before=verify_audit_continuity if after_audit is not None else None,
+        )
         after=self._configuration_snapshot()
         assert_replacement_delta(configuration_before,after,intent)
 
@@ -487,11 +502,14 @@ class RootPublicationIO:
         _journal(raw)
         # Preserve every phase as immutable content-addressed audit, before the
         # mutable head. Recovery never erases or renames a failed observation.
-        self._write_once(
+        after_audit = self._write_once(
             self._store.control, "journal-" + sha256(raw) + ".json", raw, audit=True
         )
         previous = self.journal()
-        self._replace(self._store.control, "transaction.json", raw, expected=previous)
+        self._replace(
+            self._store.control, "transaction.json", raw,
+            expected=previous, after_audit=after_audit,
+        )
 
     def publish_evidence(self, digest: str, raw: bytes) -> None:
         self._require_issuer()
@@ -524,14 +542,15 @@ class RootPublicationIO:
     def write_issuance(self, raw: bytes) -> None:
         self._require_issuer()
         _object(raw, MAX_JOURNAL)
-        self._write_once(
+        after_audit = self._write_once(
             self._store.control,
             "issuance-audit-" + sha256(raw) + ".json",
             raw,
             audit=True,
         )
         self._replace(
-            self._store.control, "issuance.json", raw, expected=self.issuance()
+            self._store.control, "issuance.json", raw,
+            expected=self.issuance(), after_audit=after_audit,
         )
 
     def save_result(self, operation_id: str, raw: bytes) -> None:

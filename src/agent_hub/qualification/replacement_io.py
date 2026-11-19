@@ -22,7 +22,7 @@ _ALLOWED = {'control':frozenset({'current.json','transaction.json','issuance.jso
 
 
 class _Census(Protocol):
-    def __call__(self, owned: tuple[ReplacementIntent,...]) -> None: ...
+    def __call__(self, owned: tuple[ReplacementIntent,...]) -> object: ...
 
 
 def validate_replacement_records(snapshot: object) -> set[str]:
@@ -97,9 +97,9 @@ class RootReplacementIO:
         harden_root_process()
         self._require_bound()  # Actual issuer or inherited parent two-lock validation.
 
-    def validate_inventory(self, owned: tuple[ReplacementIntent,...]) -> None:
+    def validate_inventory(self, owned: tuple[ReplacementIntent,...]) -> object:
         self.require_held()
-        self._census(owned)
+        return self._census(owned)
 
     def _read(self, root: RootNamespace, leaf: str, maximum: int) -> bytes | None:
         self.require_held();_name(leaf)

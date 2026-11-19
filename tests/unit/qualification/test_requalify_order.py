@@ -8,7 +8,7 @@ import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from types import ModuleType, SimpleNamespace
 from typing import Any, Self, cast
 from uuid import UUID
@@ -451,6 +451,14 @@ async def test_new_mutation_after_target_fs_cas_uses_exact_target_negative_bindi
     api: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     world = World(api, monkeypatch)
+    now = datetime.now(UTC)
+
+    class Clock:
+        @staticmethod
+        def now(tz: tzinfo) -> datetime:
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(api, 'datetime', Clock)
     world.crash_after_active = True
     with pytest.raises(Crash):
         await world.run()
@@ -459,6 +467,7 @@ async def test_new_mutation_after_target_fs_cas_uses_exact_target_negative_bindi
     previous_saved = world.io.read_result(previous.operation_id)
     world.control = {**world.control, 'epoch': previous.epoch+1, 'state':'REQUALIFICATION_REQUIRED'}
     world.live['system_settings']['channel_entry'] = 'new-channel'
+    now += timedelta(seconds=1)
     assert await world.run() == 'COMMITTED'
     head, following = ledger._head()
     assert head['phase'] == 'COMPLETED' and following.epoch == previous.epoch+1

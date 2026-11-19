@@ -13,6 +13,7 @@ import binascii
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol, cast
 
@@ -201,7 +202,7 @@ class ReplacementIO(Protocol):
 
     def require_held(self) -> None: ...
     def list_records(self) -> tuple[str, ...]: ...
-    def validate_inventory(self, owned: tuple[ReplacementIntent, ...]) -> None:
+    def validate_inventory(self, owned: tuple[ReplacementIntent, ...]) -> object:
         """Run original full census, projecting only exact owned pending temps.
 
         Validated intent/completion records must be accounted for explicitly;
@@ -285,19 +286,22 @@ class DurableReplacement:
                 owned.append(intent)
         return tuple(owned)
 
-    def _inventory(self) -> None:
+    def _inventory(self) -> object:
         owned = self.owned_temporaries()
         self.io.require_held()
-        self.io.validate_inventory(owned)
+        return self.io.validate_inventory(owned)
 
     def replace(
-        self, operation_id: str, target: str, expected: bytes | None, new: bytes
+        self, operation_id: str, target: str, expected: bytes | None, new: bytes,
+        *, verify_before: Callable[[object], None] | None = None,
     ) -> ReplacementIntent:
         intent = make_intent(operation_id, target, expected, new)
         _need(intent.namespace == self.io.namespace, "replacement_namespace")
         pending = self.list_pending()
         _need(not pending or pending == (intent,), "replacement_other_pending")
-        self._inventory()
+        inventory = self._inventory()
+        if verify_before is not None:
+            verify_before(inventory)
         saved = self._record(intent.name)
         if saved is None:
             # Do not create an ownership record around an already existing temp.

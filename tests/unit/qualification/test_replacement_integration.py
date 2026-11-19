@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from agent_hub.qualification import bootstrap, publication, replacement_io
+from agent_hub.qualification.configuration import ConfigurationNode, ConfigurationSnapshot
 from agent_hub.qualification.lifecycle import QualificationUnavailable
 from agent_hub.qualification.replacement import (
     DurableReplacement,
@@ -112,6 +113,66 @@ def test_publication_census_lists_each_namespace_once(
 
     sibling = 'evidence' if namespace == 'control' else 'control'
     assert enumerated == [namespace, sibling]
+
+
+@pytest.mark.parametrize("target", ["issuance.json", "transaction.json"])
+@pytest.mark.parametrize("drift", [False, True])
+def test_audit_postcheck_is_the_adjacent_head_replacement_comparison_baseline(
+    monkeypatch: pytest.MonkeyPatch, target: str, drift: bool,
+) -> None:
+    operation = "a" * 32
+    raw = b'{"claim":{"operation_id":"' + operation.encode() + b'"}}'
+    previous = ConfigurationSnapshot({}, {}, {})
+    live = ConfigurationSnapshot({}, {}, {})
+    after = object()
+    intent = make_intent(operation, "control:" + target, None, raw)
+    snapshots: list[object] = []
+    deltas: list[tuple[object, object, ReplacementIntent]] = []
+    records: dict[str, bytes] = {}
+    monkeypatch.setattr(publication, "harden_root_process", lambda: None)
+    io = publication.RootPublicationIO()
+    monkeypatch.setattr(io, "_require_issuer", lambda: None)
+    monkeypatch.setattr(io, "issuance", lambda: None)
+    monkeypatch.setattr(io, "journal", lambda: None)
+    monkeypatch.setattr(publication, "_journal", lambda _raw: {"operation_id": operation})
+    monkeypatch.setattr(io, "_write_once", lambda *args, **kwargs: previous)
+
+    def publication_snapshot() -> object:
+        snapshots.append(after)
+        return after
+
+    monkeypatch.setattr(io, "_configuration_snapshot", publication_snapshot)
+
+    if drift:
+        sibling = (io._store.control.path / ("issuance-audit-" + "b" * 64 + ".json")).as_posix()
+        live = ConfigurationSnapshot({}, {sibling: ConfigurationNode("regular", 0o640, 0, 10001, "b" * 64)}, {})
+    disk = RootReplacementIO("control", lambda: None, lambda _owned: live)
+    monkeypatch.setattr(replacement_io, "harden_root_process", lambda: None)
+    monkeypatch.setattr(disk, "list_records", lambda: tuple(records))
+    monkeypatch.setattr(disk, "read_record", records.get)
+    monkeypatch.setattr(disk, "create_record", records.__setitem__)
+    monkeypatch.setattr(disk, "read_temporary", lambda _name: None)
+    monkeypatch.setattr(disk, "read_target", lambda _name: None)
+    engine = DurableReplacement(disk)
+    monkeypatch.setattr(engine, "recover_same_op", lambda saved, _op: None)
+    monkeypatch.setattr(io, "_replacement_engine", lambda _namespace: engine)
+    monkeypatch.setattr(replacement_io, "assert_replacement_delta", lambda *args: deltas.append(args))
+    write = io.write_issuance if target == "issuance.json" else io.write_journal
+
+    if drift:
+        with pytest.raises(QualificationUnavailable, match="replacement_publication_baseline_changed"):
+            write(raw)
+        assert records == {}
+        assert snapshots == []
+        assert deltas == []
+        return
+
+    write(raw)
+    assert records == {intent.name: intent.raw}
+    assert snapshots == [after]
+    assert len(deltas) == 1
+    assert deltas[0][0] is live
+    assert deltas[0][1:] == (after, intent)
 
 
 def adapter(monkeypatch: pytest.MonkeyPatch) -> tuple[RootReplacementIO, ReplacementIntent, list[tuple[str, str]]]:
