@@ -293,13 +293,14 @@ def _pins(
             and "\0" not in key,
             "policy_path",
         )
-        path = PurePosixPath(key)
-        _need(
-            ".." not in path.parts
-            and path.as_posix() == key
-            and path.is_absolute() == absolute,
-            "policy_path",
-        )
+        if absolute:
+            path = PurePosixPath(key)
+            canonical = ".." not in path.parts and path.as_posix() == key and path.is_absolute()
+        else:
+            # A relative POSIX path is already canonical if each component is
+            # literal. Preserve the canonical spelling of the current directory.
+            canonical = key == "." or not {"", ".", ".."}.intersection(key.split("/"))
+        _need(canonical, "policy_path")
         if leaves:
             _name(key)
         if absolute:

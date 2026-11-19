@@ -151,3 +151,23 @@ def test_real_secret_reference_is_metadata_not_a_filesystem_path() -> None:
     q=api();value=policy()
     value['secret_fingerprints']={'secret://00000000-0000-4000-8000-000000000002':'a'*64}
     assert q.parse_policy(json.dumps(value).encode()).secret_fingerprints
+
+
+def test_relative_inventories_validate_without_per_file_path_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    q = api()
+    path_type = q.PurePosixPath
+
+    def absolute_path_only(path: str) -> Any:
+        assert path.startswith("/"), "relative policy path created a pathlib object"
+        return path_type(path)
+
+    monkeypatch.setattr(q, "PurePosixPath", absolute_path_only)
+    value = policy()
+    names = [".", ".hidden/β.py", "site-packages/module..name/entry.py", "package/.dot"]
+    value["dependency_files"] = dict.fromkeys(names, "f" * 64)
+    assert q.parse_policy(json.dumps(value).encode()).dependency_files == value["dependency_files"]
+    for name in ("", "/pkg/file", "pkg/", "./pkg", "pkg/./file", "pkg//file", "pkg/../file", ".."):
+        with pytest.raises(q.QualificationUnavailable, match="policy_path"):
+            q.parse_policy(json.dumps({**value, "dependency_files": {name: "f" * 64}}).encode())
