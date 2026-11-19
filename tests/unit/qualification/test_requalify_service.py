@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -36,6 +38,19 @@ def api() -> ModuleType:
         return importlib.import_module("agent_hub.qualification.requalify_service")
     except ModuleNotFoundError:
         pytest.fail("actual requalification service entry missing")
+
+
+def test_cold_precheck_import_defers_requalification_planner() -> None:
+    subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from agent_hub.qualification import requalify_service
+assert callable(requalify_service.requalify)
+assert "agent_hub.qualification.requalification" not in sys.modules
+"""],
+        check=True,
+        timeout=45,
+    )
 
 
 @pytest.mark.asyncio

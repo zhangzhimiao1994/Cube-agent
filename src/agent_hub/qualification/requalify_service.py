@@ -37,7 +37,6 @@ from .locking import RootIdentityBackend, _held
 from .postgres_ex import RootPostgresEX, _groups
 from .provenance import OriginalChainVerifier, RootProofRepository, VerifiedAncestry
 from .publication import JournaledPublisher, RootPublicationIO
-from .requalification import RequalificationPlan, plan_requalification
 from .store import (
     MAX_POLICY_BYTES,
     InstallationPolicy,
@@ -48,6 +47,7 @@ from .store import (
 
 if TYPE_CHECKING:
     from .postgres_ex import RootPostgresFinalizer
+    from .requalification import RequalificationPlan
 
 _CONTEXT_FIELDS = {"schema", "expected_control", "old_policy_sha256", "new_policy_sha256",
                    "cleanup_identity", "negative_identity_base64"}
@@ -264,6 +264,8 @@ def _writer(io: RootPublicationIO) -> _Writer:
 
 
 def _derive(store: RootFileStore, expected: bytes, live: Mapping[str, object]) -> RequalificationPlan:
+    from .requalification import plan_requalification
+
     base, _ = store.installation()
     current, old = _old_policy(store, expected)
     result = parse_installation_result(store.control.read('installation-result.json',
