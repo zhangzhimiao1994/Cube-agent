@@ -180,6 +180,98 @@ async def test_saved_quiet_uses_original_tag_and_backend_not_finalizer_identity(
         await frame.commit(new_policy_sha256='a' * 64, new_protected_secret_ids=(UUID(int=1),))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('filesystem_seconds', 'second_wait_seconds', 'second_timeout'),
+    [(15.557, 2.1, 2.0), (36.0, 1.1, 1.0)],
+)
+async def test_finalizer_enforces_cumulative_io_and_absolute_wall_deadlines(
+    monkeypatch: pytest.MonkeyPatch,
+    filesystem_seconds: float,
+    second_wait_seconds: float,
+    second_timeout: float,
+) -> None:
+    loop = asyncio.get_running_loop()
+    now = 100.0
+    frame = pgmod.RootPostgresFinalizer(database='db', application_role='app', owner_role='guard',
+        tenant_id=TENANT, expected_active_control=active(), saved_cleanup_identity=saved(), deadline=140.0)
+    native_waits = iter((3.0, second_wait_seconds))
+    timeouts: list[float] = []
+
+    async def wait(
+        futures: set[asyncio.Future[str]], *, timeout: float,
+    ) -> tuple[set[asyncio.Future[str]], set[asyncio.Future[str]]]:
+        nonlocal now
+        assert all(future.done() for future in futures)
+        timeouts.append(timeout)
+        now += next(native_waits)
+        return futures, set()
+
+    monkeypatch.setattr(loop, 'time', lambda: now)
+    monkeypatch.setattr(asyncio, 'wait', wait)
+    ready: asyncio.Future[str] = loop.create_future()
+    ready.set_result('readback')
+
+    assert await frame._bounded(ready, 10.0) == 'readback'
+    now += filesystem_seconds
+    with pytest.raises(QualificationUnavailable, match='requalification_deadline_or_io_unknown'):
+        await frame._bounded(ready, 10.0)
+    assert timeouts == [5.0, second_timeout]
+    assert frame.deadline == 140.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('late_child', ['observer', 'session'])
+async def test_finalizer_retains_ownership_when_spawn_finishes_at_deadline(
+    monkeypatch: pytest.MonkeyPatch, late_child: str,
+) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    end = clock() + 5.0
+    signals: list[tuple[int, int]] = []
+    markers: list[str] = []
+    writes: list[bytes] = []
+    observer = ProcessModel()
+    session = SessionModel(PipeModel(writes, []))
+    observer_live = False
+
+    async def spawn(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
+        nonlocal elapsed, observer_live
+        if '--command' in args:
+            if late_child == 'observer':
+                observer_live = True
+                elapsed = 5.1
+            return cast(asyncio.subprocess.Process, observer)
+        assert late_child == 'session'
+        elapsed = 5.1
+        return cast(asyncio.subprocess.Process, session)
+
+    def stop_observer(pid: int, sig: int) -> None:
+        nonlocal observer_live
+        signals.append((pid, sig))
+        observer_live = False
+
+    frame = pgmod.RootPostgresFinalizer(database='db', application_role='app', owner_role='guard',
+        tenant_id=TENANT, expected_active_control=active(), saved_cleanup_identity=saved(), deadline=end,
+        on_cleanup_unknown=lambda: markers.append('unconfirmed'))
+    monkeypatch.setattr(loop, 'time', lambda: clock() + elapsed)
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    monkeypatch.setattr(frame, '_require', lambda: None)
+    monkeypatch.setattr(frame, '_start_ticks', lambda pid: 123)
+    monkeypatch.setattr(frame, '_group_exists', lambda pid: observer_live and pid == observer.pid)
+    monkeypatch.setattr(pgmod._groups, 'killpg', stop_observer, raising=False)
+
+    with pytest.raises(QualificationUnavailable):
+        await frame.__aenter__()
+    assert frame.deadline == end and not frame.cleanup_quiet_confirmed and not writes
+    if late_child == 'observer':
+        assert signals == [(observer.pid, 9)] and not observer_live
+    else:
+        assert frame.process is session
+        assert frame.cleanup_unknown and frame.cleanup_marker_confirmed and markers == ['unconfirmed']
+
+
 def test_saved_identity_rejects_unknown_fields_and_bool_pid() -> None:
     kind = pgmod.RootPostgresFinalizer
     for bad in ({**saved(), 'secret': 'never export'}, {**saved(), 'root_pid': True}):

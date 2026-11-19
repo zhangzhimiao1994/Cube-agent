@@ -605,7 +605,21 @@ async def test_actual_caller_finishes_sameop_after_native_busy_quiet_and_readonl
     native_factory = api._native_finalizer
     world = World(api, monkeypatch)
     model_commit = api.RootPostgresEX.commit
+    static = api._static
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    filesystem_seconds = 0.0
     owner = asyncio.current_task()
+
+    def slow_final_static(policy: InstallationPolicy) -> str:
+        nonlocal filesystem_seconds
+        result = cast(str, static(policy))
+        if world.sh_held:
+            filesystem_seconds = 15.557  # Duration observed in the installed service.
+        return result
+
+    monkeypatch.setattr(api, '_static', slow_final_static)
+    monkeypatch.setattr(loop, 'time', lambda: monotonic() + filesystem_seconds)
     original: pgmod.RootPostgresEX | None = None
     final: pgmod.RootPostgresFinalizer | None = None
     observed: list[bytes] = []

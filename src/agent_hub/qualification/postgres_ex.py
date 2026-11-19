@@ -214,6 +214,7 @@ class RootPostgresEX:
             await self._bounded(self._spawn, 1.0, retain=True)
             self._adopt()
             assert self.process is not None
+            _need(self._remaining() > 0, 'requalification_deadline_or_io_unknown')
             self._process_start_ticks = self._start_ticks(self.process.pid)
             self.live = await self._exchange(self._begin_sql())
             _need(self.live.get('schema')==self._snapshot_schema(), 'requalification_snapshot_schema')
@@ -349,6 +350,7 @@ class RootPostgresEX:
         try:
             probe = await self._bounded(self._observer_spawn, 1.0, retain=True)
             self._observer = probe
+            _need(self._remaining() > 0, 'requalification_deadline_or_io_unknown')
             output,_=await self._bounded(probe.communicate(), 4.0)
             _need(probe.returncode==0 and output.strip()==b'quiet','requalification_backend_cleanup_unknown')
         finally:
@@ -472,10 +474,12 @@ class RootPostgresFinalizer(RootPostgresEX):
         self._expected_active_control = active_control(expected_active_control, tenant_id)
         self._saved_cleanup_identity = _cleanup_identity(saved_cleanup_identity)
         self._predecessor = predecessor
-        self._finalizer_deadline: float | None = None
-        # The original mutating tag is limited to two observations. This fixed
-        # READ ONLY session has one separate tail observation within the SAME
-        # absolute deadline and finalizer subdeadline, never a fresh window.
+        # Synchronous filesystem validation holds the same SH frame and counts
+        # against the inherited wall deadline. Only native waits spend these
+        # five seconds, shared by startup, probes, and verified cleanup.
+        self._io_seconds_remaining = 5.0
+        # The original mutating tag is limited to two observations. The
+        # read-only session has one separate tail observation.
         self._saved_budget = _ProbeBudget()
         self._budget = _ProbeBudget(1)
         if predecessor is not None:
@@ -485,10 +489,20 @@ class RootPostgresFinalizer(RootPostgresEX):
         self.application_name = 'agent-hub-qualification-final-' + str(os.getpid())
 
     def _remaining(self) -> float:
-        remaining = super()._remaining()
-        if self._finalizer_deadline is not None:
-            remaining = min(remaining, max(0.0, self._finalizer_deadline - asyncio.get_running_loop().time()))
-        return remaining
+        return min(super()._remaining(), self._io_seconds_remaining)
+
+    async def _bounded(self, operation: Awaitable[_T], seconds: float, *, retain: bool = False) -> _T:
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        try:
+            result = await super()._bounded(operation, seconds, retain=retain)
+        finally:
+            self._io_seconds_remaining = max(0.0, self._io_seconds_remaining - (clock() - started))
+        # A completed spawn must return its handle for adoption and cleanup.
+        # Spawn callers check the deadline before using the adopted process.
+        if not retain:
+            _need(self._remaining() > 0, 'requalification_deadline_or_io_unknown')
+        return result
 
     async def __aenter__(self) -> Self:
         await self.verify_saved_cleanup()
@@ -498,8 +512,6 @@ class RootPostgresFinalizer(RootPostgresEX):
         """Only the saved original group/tag; no ACTIVE frame or DB write."""
         self._require()
         self._start_deadline()
-        if self._finalizer_deadline is None:
-            self._finalizer_deadline = min(self.deadline, asyncio.get_running_loop().time() + 5.0)
         if self._predecessor is not None:
             self._predecessor._require()
             _need(self._predecessor.cleanup_quiet_confirmed
