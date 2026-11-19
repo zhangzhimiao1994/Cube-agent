@@ -489,13 +489,7 @@ class RootPublicationIO:
         return self._store.read_manifest()
 
     def journal(self) -> bytes | None:
-        self._require_issuer()
-        with self._store.control.held() as parent:
-            try:
-                os.stat("transaction.json", dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                return None
-        return self._store.control.read("transaction.json", maximum=MAX_JOURNAL)
+        return self._optional_control("transaction.json", maximum=MAX_JOURNAL)
 
     def write_journal(self, raw: bytes) -> None:
         self._require_issuer()
@@ -526,15 +520,9 @@ class RootPublicationIO:
         self._require_issuer()
         self._replace(self._store.control, "current.json", new, expected=expected)
 
-    def _optional_control(self, name: str) -> bytes | None:
+    def _optional_control(self, name: str, *, maximum: int = 131072) -> bytes | None:
         self._require_issuer()
-        _name(name)
-        with self._store.control.held() as parent:
-            try:
-                os.stat(name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                return None
-        return self._store.control.read(name, maximum=131072)
+        return self._store.control.read_optional(name, maximum=maximum)
 
     def issuance(self) -> bytes | None:
         return self._optional_control("issuance.json")

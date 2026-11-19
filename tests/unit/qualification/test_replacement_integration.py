@@ -1,11 +1,15 @@
 """Product adapter recovery contracts; modeled disk/Root fences, no Root grant."""
 from __future__ import annotations
 
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from agent_hub.qualification import bootstrap, publication, replacement_io
+from agent_hub.qualification import bootstrap, publication, replacement_io, store
 from agent_hub.qualification.configuration import ConfigurationNode, ConfigurationSnapshot
 from agent_hub.qualification.lifecycle import QualificationUnavailable
 from agent_hub.qualification.replacement import (
@@ -207,3 +211,55 @@ def test_wrong_completion_does_not_make_any_file_durable_or_write(monkeypatch: p
     with pytest.raises(QualificationUnavailable, match='replacement_completion_digest'):
         io.create_record(intent.completion_name, b'{}')
     assert events == []
+
+
+@pytest.mark.parametrize("case", ["present", "missing", "disappeared", "replaced"])
+def test_optional_record_read_pins_one_directory_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    io = RootReplacementIO("control", lambda: None, lambda _owned: None)
+    name = "replacement-" + "a" * 64 + ".json"
+    entries: list[int] = []
+    stats: list[int] = []
+    payload = b"exact-record"
+    parts = iter((payload, b""))
+    metadata = {
+        "st_dev": 1, "st_ino": 2, "st_mode": stat.S_IFREG | 0o640, "st_uid": 0,
+        "st_gid": 10001, "st_nlink": 1, "st_size": len(payload), "st_mtime_ns": 10,
+        "st_ctime_ns": 10,
+    }
+
+    @contextmanager
+    def held() -> Iterator[int]:
+        entries.append(19)
+        yield 19
+
+    def stat_name(leaf: str, *, dir_fd: int, follow_symlinks: bool) -> SimpleNamespace:
+        assert leaf == name and dir_fd == 19 and not follow_symlinks
+        stats.append(dir_fd)
+        if case == "missing":
+            raise FileNotFoundError
+        if case == "replaced" and len(stats) == 2:
+            return SimpleNamespace(**(metadata | {"st_ino": 3}))
+        return SimpleNamespace(**metadata)
+
+    def open_name(leaf: str, flags: int, *, dir_fd: int) -> int:
+        assert leaf == name and dir_fd == 19 and flags & 1
+        if case == "disappeared":
+            raise FileNotFoundError
+        return 20
+
+    posix = SimpleNamespace(O_RDONLY=0, O_NOFOLLOW=1, O_NONBLOCK=2, O_CLOEXEC=4,
+                           open=open_name, stat=stat_name, fstat=lambda _fd: SimpleNamespace(**metadata),
+                           read=lambda _fd, _size: next(parts), close=lambda _fd: None)
+    monkeypatch.setattr(io.store.control, "held", held)
+    monkeypatch.setattr(io, "require_held", lambda: None)
+    monkeypatch.setattr(store, "os", posix)
+    monkeypatch.setattr(replacement_io, "os", posix)
+    if case in {"disappeared", "replaced"}:
+        code = "root_leaf_unavailable" if case == "disappeared" else "root_leaf_replaced"
+        with pytest.raises(QualificationUnavailable, match=code):
+            io.read_record(name)
+    else:
+        assert io.read_record(name) == (None if case == "missing" else payload)
+    assert entries == [19]

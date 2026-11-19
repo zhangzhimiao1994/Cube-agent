@@ -135,35 +135,58 @@ class RootNamespace:
 
     @contextmanager
     def leaf(self, name: str, *, maximum: int) -> Iterator[int]:
+        self._validate_read(name, maximum)
+        with self.held() as parent, self._leaf_at(parent, name, maximum) as fd:
+            yield fd
+
+    @staticmethod
+    def _validate_read(name: str, maximum: int) -> None:
         _name(name)
         _need(
             type(maximum) is int and 0 < maximum <= MAX_POLICY_BYTES, "root_read_limit"
         )
-        with self.held() as parent:
-            fd = -1
-            try:
-                posix = cast(_PosixFlags, os)
-                fd = os.open(
-                    name,
-                    os.O_RDONLY | posix.O_NOFOLLOW | posix.O_NONBLOCK | posix.O_CLOEXEC,
-                    dir_fd=parent,
-                )
-                before = os.fstat(fd)
-                check_leaf(before, maximum=maximum)
-                yield fd
-                after = os.fstat(fd)
-                check_leaf(after, maximum=maximum)
-                _need(
-                    stamp(before) == stamp(after)
-                    and stamp(os.stat(name, dir_fd=parent, follow_symlinks=False))
-                    == stamp(after),
-                    "root_leaf_replaced",
-                )
-            except OSError:
-                raise QualificationUnavailable("root_leaf_unavailable") from None
-            finally:
-                if fd >= 0:
-                    os.close(fd)
+
+    @staticmethod
+    @contextmanager
+    def _leaf_at(parent: int, name: str, maximum: int) -> Iterator[int]:
+        fd = -1
+        try:
+            posix = cast(_PosixFlags, os)
+            fd = os.open(
+                name,
+                os.O_RDONLY | posix.O_NOFOLLOW | posix.O_NONBLOCK | posix.O_CLOEXEC,
+                dir_fd=parent,
+            )
+            before = os.fstat(fd)
+            check_leaf(before, maximum=maximum)
+            yield fd
+            after = os.fstat(fd)
+            check_leaf(after, maximum=maximum)
+            _need(
+                stamp(before) == stamp(after)
+                and stamp(os.stat(name, dir_fd=parent, follow_symlinks=False))
+                == stamp(after),
+                "root_leaf_replaced",
+            )
+        except OSError:
+            raise QualificationUnavailable("root_leaf_unavailable") from None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    @staticmethod
+    def _read_bytes(fd: int, maximum: int) -> bytes:
+        chunks: list[bytes] = []
+        remaining = maximum + 1
+        while remaining:
+            part = os.read(fd, min(remaining, 65_536))
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+        raw = b"".join(chunks)
+        _need(0 < len(raw) <= maximum, "root_leaf_size")
+        return raw
 
     def read(
         self, name: str, *, maximum: int, expected_sha256: str | None = None
@@ -172,19 +195,21 @@ class RootNamespace:
         if expected_sha256 is not None:
             _digest(expected_sha256)
         with self.leaf(name, maximum=maximum) as fd:
-            chunks: list[bytes] = []
-            remaining = maximum + 1
-            while remaining:
-                part = os.read(fd, min(remaining, 65_536))
-                if not part:
-                    break
-                chunks.append(part)
-                remaining -= len(part)
-            raw = b"".join(chunks)
-            _need(0 < len(raw) <= maximum, "root_leaf_size")
+            raw = self._read_bytes(fd, maximum)
             if expected_sha256 is not None:
                 _need(sha256(raw) == expected_sha256, "root_leaf_digest")
             return raw
+
+    def read_optional(self, name: str, *, maximum: int) -> bytes | None:
+        """Check presence and read under the same verified directory chain."""
+        self._validate_read(name, maximum)
+        with self.held() as parent:
+            try:
+                os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            with self._leaf_at(parent, name, maximum) as fd:
+                return self._read_bytes(fd, maximum)
 
 
 @dataclass(frozen=True, slots=True)

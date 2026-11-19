@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import PurePosixPath
 from types import SimpleNamespace
@@ -282,9 +281,11 @@ def test_snapshot_has_no_production_root_path_or_uid_override() -> None:
 class SyntheticPosix:
     """Finite descriptor filesystem fault model; not native Root evidence."""
 
+    O_RDONLY = 0
     O_NOFOLLOW = 1
     O_CLOEXEC = 2
     O_NONBLOCK = 4
+    O_DIRECTORY = 8
 
     def __init__(
         self,
@@ -294,12 +295,25 @@ class SyntheticPosix:
         uid: int = 0,
         mode: int = 0o640,
         nlink: int = 1,
+        nested: bool = False,
+        directory_race: str | None = None,
     ) -> None:
+        self.directory_entries = {
+            (3, "etc"): 4,
+            (4, "agent-hub"): 1,
+            (1, "nested"): 5,
+            (5, "inner"): 6,
+        }
         self.raw = b"synthetic secret only"
         self.changed_listing, self.replaced_inode = changed_listing, replaced_inode
         self.uid, self.mode, self.nlink = uid, mode, nlink
+        self.nested, self.directory_race = nested, directory_race
         self.offset = self.listings = 0
         self.opens: list[str] = []
+        self.namespaces: list[str] = []
+        self.directory_opens: list[tuple[int, str]] = []
+        self.nested_visited = False
+        self.inner_visited = False
 
     def info(self, name: str) -> Any:
         kind = 0o040000 if name == "root" else 0o120000 if name == "alias" else 0o100000
@@ -320,26 +334,83 @@ class SyntheticPosix:
         )
 
     def fstat(self, fd: int) -> Any:
-        return self.info("root" if fd == 1 else "secrets.env")
+        if fd == 3 or fd in self.directory_entries.values():
+            result = self.directory_info(fd)
+            if fd == 5 and self.directory_race == "open":
+                result.st_ino += 100
+            return result
+        assert fd == 2
+        return self.info("secrets.env")
+
+    def directory_info(self, fd: int) -> Any:
+        result = self.info("root")
+        result.st_ino = fd
+        if self.listings == 1 and not self.nested_visited and (
+            (fd == 3 and self.directory_race == "anchor_entry")
+            or (fd == 4 and self.directory_race == "ancestor_entry")
+        ):
+            result.st_mode |= 0o022
+        return result
 
     def listdir(self, fd: int) -> list[str]:
+        if fd == 5:
+            self.nested_visited = True
+            return ["inner"]
+        if fd == 6:
+            self.inner_visited = True
+            return []
         assert fd == 1
         self.listings += 1
         return [
             "alias",
             "secrets.env",
+            *(["nested"] if self.nested else []),
             *(["surprise"] if self.changed_listing and self.listings > 1 else []),
         ]
 
     def stat(self, name: str, **kwargs: Any) -> Any:
-        assert kwargs == {"dir_fd": 1, "follow_symlinks": False}
+        assert kwargs["follow_symlinks"] is False
+        if name == "/":
+            assert kwargs["dir_fd"] == 3
+            result = self.directory_info(3)
+            if self.inner_visited and self.directory_race == "anchor_exit":
+                result.st_ino += 100
+            return result
+        entry = (kwargs["dir_fd"], name)
+        if entry in self.directory_entries:
+            result = self.directory_info(self.directory_entries[entry])
+            if (
+                entry == (3, "etc")
+                and self.listings == 1
+                and not self.nested_visited
+                and self.directory_race == "ancestor_name_entry"
+            ):
+                result.st_mode |= 0o022
+            if (
+                self.inner_visited
+                and self.listings == 1
+                and self.directory_race == "ancestor"
+                and entry == (3, "etc")
+            ):
+                result.st_ino += 100
+            return result
+        assert kwargs["dir_fd"] == 1
         return self.info(name)
 
     def readlink(self, name: str, **kwargs: Any) -> str:
         assert name == "alias" and kwargs == {"dir_fd": 1}
         return "/outside/must-never-be-opened"
 
-    def open(self, name: str, flags: int, *, dir_fd: int) -> int:
+    def open(self, name: str, flags: int, *, dir_fd: int | None = None) -> int:
+        if dir_fd is None:
+            assert name == "/" and flags & self.O_DIRECTORY and flags & self.O_NOFOLLOW
+            self.namespaces.append(name)
+            return 3
+        entry = (dir_fd, name)
+        if entry in self.directory_entries:
+            assert flags & self.O_DIRECTORY and flags & self.O_NOFOLLOW
+            self.directory_opens.append(entry)
+            return self.directory_entries[entry]
         assert dir_fd == 1 and name == "secrets.env"
         assert flags & self.O_NOFOLLOW
         self.opens.append(name)
@@ -352,21 +423,14 @@ class SyntheticPosix:
         return raw
 
     def close(self, fd: int) -> None:
-        assert fd == 2
+        assert fd in {2, 3} or fd in self.directory_entries.values()
 
 
 def scan(monkeypatch: pytest.MonkeyPatch, filesystem: SyntheticPosix) -> Any:
     q = api()
-
-    class Namespace:
-        def __init__(self, path: object) -> None:
-            assert str(path) == "/etc/agent-hub"
-
-        @contextmanager
-        def held(self) -> Any:
-            yield 1
-
-    monkeypatch.setattr(q, "RootNamespace", Namespace)
+    store = importlib.import_module("agent_hub.qualification.store")
+    monkeypatch.setattr(store, "_linux", lambda: None)
+    monkeypatch.setattr(store, "os", filesystem)
     monkeypatch.setattr(q, "_posix", filesystem)
     return q._scan_root(PurePosixPath("/etc/agent-hub"))
 
@@ -386,6 +450,51 @@ def test_scanner_hashes_all_entries_without_following_symlinks_or_retaining_secr
     )
     assert nodes["/etc/agent-hub/secrets.env"].sha256 == sha256(fs.raw)
     assert fs.opens == ["secrets.env"] and retained == {}
+
+
+def test_scanner_opens_each_directory_edge_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    fs = SyntheticPosix(nested=True)
+    nodes, retained = scan(monkeypatch, fs)
+
+    assert fs.namespaces == ["/"]
+    assert fs.directory_opens == [(3, "etc"), (4, "agent-hub"), (1, "nested"), (5, "inner")]
+    assert nodes["/etc/agent-hub/nested"].kind == "directory"
+    assert nodes["/etc/agent-hub/nested/inner"].kind == "directory"
+    assert nodes["/etc/agent-hub/secrets.env"].sha256 == sha256(fs.raw)
+    assert retained == {}
+
+
+@pytest.mark.parametrize(
+    ("race", "reason"),
+    [
+        ("open", "configuration_directory_changed|root_ancestor_replaced"),
+        ("ancestor", "root_ancestor_replaced"),
+    ],
+)
+def test_scanner_rejects_directory_rebinding(
+    monkeypatch: pytest.MonkeyPatch, race: str, reason: str
+) -> None:
+    with pytest.raises(QualificationUnavailable, match=reason):
+        scan(monkeypatch, SyntheticPosix(nested=True, directory_race=race))
+
+
+@pytest.mark.parametrize(
+    "race", ["anchor_entry", "ancestor_entry", "ancestor_name_entry"]
+)
+def test_scanner_rejects_writable_ancestors_before_entering_a_subtree(
+    monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    fs = SyntheticPosix(nested=True, directory_race=race)
+    with pytest.raises(QualificationUnavailable, match="root_directory_identity"):
+        scan(monkeypatch, fs)
+    assert not fs.nested_visited  # The fault clears if the subtree's listing starts.
+
+
+def test_scanner_rechecks_slash_binding_at_subtree_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(QualificationUnavailable, match="root_ancestor_replaced"):
+        scan(monkeypatch, SyntheticPosix(nested=True, directory_race="anchor_exit"))
 
 
 @pytest.mark.parametrize(

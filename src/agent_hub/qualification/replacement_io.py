@@ -102,11 +102,8 @@ class RootReplacementIO:
         return self._census(owned)
 
     def _read(self, root: RootNamespace, leaf: str, maximum: int) -> bytes | None:
-        self.require_held();_name(leaf)
-        with root.held() as parent:
-            try: os.stat(leaf,dir_fd=parent,follow_symlinks=False)
-            except FileNotFoundError: return None
-        return root.read(leaf,maximum=maximum)
+        self.require_held()
+        return root.read_optional(leaf, maximum=maximum)
 
     def list_records(self) -> tuple[str,...]:
         self.require_held()

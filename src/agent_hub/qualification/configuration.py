@@ -11,8 +11,9 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -140,6 +141,7 @@ class _Posix(Protocol):
     O_NOFOLLOW: int
     O_CLOEXEC: int
     O_NONBLOCK: int
+    O_DIRECTORY: int
 
     def getuid(self) -> int: ...
     def geteuid(self) -> int: ...
@@ -191,115 +193,159 @@ def _scan_root(root: Path) -> tuple[dict[str, ConfigurationNode], dict[str, byte
     nodes: dict[str, ConfigurationNode] = {}
     contents: dict[str, bytes] = {}
 
-    def walk(path: Path, depth: int) -> None:
-        _need(depth <= 64 and len(nodes) < MAX_NODES, "configuration_inventory_limit")
-        with RootNamespace(path).held() as parent:
-            directory = _posix.fstat(parent)
-            check_directory(directory)
-            nodes[str(path)] = ConfigurationNode(
-                "directory",
-                stat.S_IMODE(directory.st_mode),
-                directory.st_uid,
-                directory.st_gid,
-                _EMPTY,
-            )
-            names = sorted(_posix.listdir(parent))
-            _need(len(names) <= MAX_NODES, "configuration_inventory_limit")
-            for name in names:
-                _name(name)
-                child = path / name
-                info = _posix.stat(name, dir_fd=parent, follow_symlinks=False)
-                _need(
-                    info.st_uid == 0
-                    and (stat.S_ISLNK(info.st_mode) or not info.st_mode & 0o022),
-                    "configuration_metadata",
-                )
-                if stat.S_ISDIR(info.st_mode):
-                    check_directory(info)
-                    walk(child, depth + 1)
-                    _need(
-                        stamp(info)
-                        == stamp(
-                            _posix.stat(name, dir_fd=parent, follow_symlinks=False)
-                        ),
-                        "configuration_directory_changed",
-                    )
-                    continue
-                _need(info.st_nlink == 1, "configuration_hardlink")
-                digest: str
-                if stat.S_ISLNK(info.st_mode):
-                    target = _posix.readlink(name, dir_fd=parent).encode()
-                    _need(
-                        0 < len(target) <= MAX_FILE_BYTES, "configuration_symlink_size"
-                    )
-                    digest = sha256(target)
-                    kind = "symlink"
-                else:
-                    _need(stat.S_ISREG(info.st_mode), "configuration_special_file")
-                    parent_path = PurePosixPath(child.parent.as_posix())
-                    control_path = PurePosixPath(CONTROL_DIRECTORY.as_posix())
-                    limit = (
-                        MAX_INSTALLATION_RESULT_BYTES
-                        if child == CONTROL_DIRECTORY / "installation-result.json"
-                        else MAX_POLICY_BYTES
-                        if _POLICY.fullmatch(name)
-                        and child.parent == EVIDENCE_DIRECTORY
-                        else 4_000_000
-                        if parent_path
-                        in {control_path / "code", control_path / "proofs"}
-                        else MAX_FILE_BYTES
-                    )
-                    _need(0 <= info.st_size <= limit, "configuration_size")
-                    fd = _posix.open(
-                        name,
-                        os.O_RDONLY
-                        | _posix.O_NOFOLLOW
-                        | _posix.O_CLOEXEC
-                        | _posix.O_NONBLOCK,
-                        dir_fd=parent,
-                    )
-                    try:
-                        _need(
-                            stamp(info) == stamp(_posix.fstat(fd)),
-                            "configuration_open_changed",
-                        )
-                        hashed = hashlib.sha256()
-                        retained: list[bytes] = []
-                        count = 0
-                        while part := _posix.read(fd, 65_536):
-                            count += len(part)
-                            _need(count <= limit, "configuration_size")
-                            hashed.update(part)
-                            if _capture(str(child)):
-                                retained.append(part)
-                        _need(
-                            count == info.st_size
-                            and stamp(info) == stamp(_posix.fstat(fd)),
-                            "configuration_file_changed",
-                        )
-                        digest = hashed.hexdigest()
-                        if _capture(str(child)):
-                            contents[str(child)] = b"".join(retained)
-                    finally:
-                        _posix.close(fd)
-                    kind = "regular"
-                _need(
-                    stamp(info)
-                    == stamp(_posix.stat(name, dir_fd=parent, follow_symlinks=False)),
-                    "configuration_file_changed",
-                )
-                nodes[str(child)] = ConfigurationNode(
-                    kind, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, digest
-                )
-                _need(len(nodes) <= MAX_NODES, "configuration_inventory_limit")
+    links: list[tuple[int, str, int]] = []
+    flags = os.O_RDONLY | _posix.O_DIRECTORY | _posix.O_NOFOLLOW | _posix.O_CLOEXEC
+
+    @contextmanager
+    def pin_directory(parent: int, name: str) -> Iterator[int]:
+        fd = _posix.open(name, flags, dir_fd=parent)
+        links.append((parent, name, fd))
+        try:
+            yield fd
+        finally:
+            links.pop()
+            _posix.close(fd)
+
+    def verify_links() -> None:
+        # Keep RootNamespace's ancestor checks at each subtree boundary,
+        # even though descendants are opened from the pinned parent.
+        for parent, name, fd in links:
+            opened = _posix.fstat(fd)
+            check_directory(opened)
+            named = _posix.stat(name, dir_fd=parent, follow_symlinks=False)
+            check_directory(named)
             _need(
-                names == sorted(_posix.listdir(parent))
-                and stamp(directory) == stamp(_posix.fstat(parent)),
-                "configuration_tree_changed",
+                (named.st_dev, named.st_ino, named.st_mode, named.st_uid, named.st_gid)
+                == (opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid, opened.st_gid),
+                "root_ancestor_replaced",
             )
 
+    def walk(path: Path, parent: int, directory: os.stat_result, depth: int) -> None:
+        _need(depth <= 64 and len(nodes) < MAX_NODES, "configuration_inventory_limit")
+        verify_links()
+        check_directory(directory)
+        nodes[str(path)] = ConfigurationNode(
+            "directory",
+            stat.S_IMODE(directory.st_mode),
+            directory.st_uid,
+            directory.st_gid,
+            _EMPTY,
+        )
+        names = sorted(_posix.listdir(parent))
+        _need(len(names) <= MAX_NODES, "configuration_inventory_limit")
+        for name in names:
+            _name(name)
+            child = path / name
+            info = _posix.stat(name, dir_fd=parent, follow_symlinks=False)
+            _need(
+                info.st_uid == 0
+                and (stat.S_ISLNK(info.st_mode) or not info.st_mode & 0o022),
+                "configuration_metadata",
+            )
+            if stat.S_ISDIR(info.st_mode):
+                check_directory(info)
+                _need(
+                    depth < 64 and len(nodes) < MAX_NODES, "configuration_inventory_limit"
+                )
+                with pin_directory(parent, name) as child_fd:
+                    opened = _posix.fstat(child_fd)
+                    _need(
+                        stamp(info) == stamp(opened), "configuration_directory_changed"
+                    )
+                    walk(child, child_fd, opened, depth + 1)
+                _need(
+                    stamp(info)
+                    == stamp(
+                        _posix.stat(name, dir_fd=parent, follow_symlinks=False)
+                    ),
+                    "configuration_directory_changed",
+                )
+                continue
+            _need(info.st_nlink == 1, "configuration_hardlink")
+            digest: str
+            if stat.S_ISLNK(info.st_mode):
+                target = _posix.readlink(name, dir_fd=parent).encode()
+                _need(
+                    0 < len(target) <= MAX_FILE_BYTES, "configuration_symlink_size"
+                )
+                digest = sha256(target)
+                kind = "symlink"
+            else:
+                _need(stat.S_ISREG(info.st_mode), "configuration_special_file")
+                parent_path = PurePosixPath(child.parent.as_posix())
+                control_path = PurePosixPath(CONTROL_DIRECTORY.as_posix())
+                limit = (
+                    MAX_INSTALLATION_RESULT_BYTES
+                    if child == CONTROL_DIRECTORY / "installation-result.json"
+                    else MAX_POLICY_BYTES
+                    if _POLICY.fullmatch(name)
+                    and child.parent == EVIDENCE_DIRECTORY
+                    else 4_000_000
+                    if parent_path
+                    in {control_path / "code", control_path / "proofs"}
+                    else MAX_FILE_BYTES
+                )
+                _need(0 <= info.st_size <= limit, "configuration_size")
+                fd = _posix.open(
+                    name,
+                    os.O_RDONLY
+                    | _posix.O_NOFOLLOW
+                    | _posix.O_CLOEXEC
+                    | _posix.O_NONBLOCK,
+                    dir_fd=parent,
+                )
+                try:
+                    _need(
+                        stamp(info) == stamp(_posix.fstat(fd)),
+                        "configuration_open_changed",
+                    )
+                    hashed = hashlib.sha256()
+                    retained: list[bytes] = []
+                    count = 0
+                    while part := _posix.read(fd, 65_536):
+                        count += len(part)
+                        _need(count <= limit, "configuration_size")
+                        hashed.update(part)
+                        if _capture(str(child)):
+                            retained.append(part)
+                    _need(
+                        count == info.st_size
+                        and stamp(info) == stamp(_posix.fstat(fd)),
+                        "configuration_file_changed",
+                    )
+                    digest = hashed.hexdigest()
+                    if _capture(str(child)):
+                        contents[str(child)] = b"".join(retained)
+                finally:
+                    _posix.close(fd)
+                kind = "regular"
+            _need(
+                stamp(info)
+                == stamp(_posix.stat(name, dir_fd=parent, follow_symlinks=False)),
+                "configuration_file_changed",
+            )
+            nodes[str(child)] = ConfigurationNode(
+                kind, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, digest
+            )
+            _need(len(nodes) <= MAX_NODES, "configuration_inventory_limit")
+        _need(
+            names == sorted(_posix.listdir(parent))
+            and stamp(directory) == stamp(_posix.fstat(parent)),
+            "configuration_tree_changed",
+        )
+        verify_links()
+
     try:
-        walk(root, 0)
+        _need(root.is_absolute() and ".." not in root.parts, "root_namespace_path")
+        anchor = root.parents[-1] if root != root.parent else root
+        with RootNamespace(anchor).held() as anchor_fd, ExitStack() as chain:
+            # The absolute name also binds the pinned slash to the live root.
+            links.append((anchor_fd, anchor.as_posix(), anchor_fd))
+            parent = anchor_fd
+            for name in root.parts[1:]:
+                parent = chain.enter_context(pin_directory(parent, name))
+                check_directory(_posix.fstat(parent))
+            walk(root, parent, _posix.fstat(parent), 0)
     except (OSError, UnicodeError):
         raise QualificationUnavailable("configuration_unavailable") from None
     return nodes, contents
