@@ -730,6 +730,56 @@ def test_qualification_units_half_install_or_unknown_manager_state_is_rejected(
         q._unit_inventory()
 
 
+def test_effective_units_are_observed_concurrently_without_changing_hashes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from threading import Barrier, BrokenBarrierError
+
+    q = api()
+    first = frozenset(q.UNIT_NAMES[:2])
+    together = Barrier(len(first))
+    bodies = {name: (f"# effective {name}\n[Unit]\n").encode() for name in q.UNIT_NAMES}
+
+    def systemctl(argv: list[str], **_kwargs: Any) -> Any:
+        _, action, name, *_ = argv
+        if action == "show":
+            return SimpleNamespace(stdout=b"loaded\n")
+        assert action == "cat"
+        if name in first:
+            try:
+                together.wait(timeout=2)
+            except BrokenBarrierError:
+                pytest.fail("independent unit reads still execute serially")
+        return SimpleNamespace(stdout=bodies[name])
+
+    monkeypatch.setattr(q.subprocess, "run", systemctl)
+    units = q._unit_inventory()
+    assert list(units) == ["unit:" + name for name in q.UNIT_NAMES]
+    assert {name: node.sha256 for name, node in units.items()} == {
+        "unit:" + name: sha256(body) for name, body in bodies.items()
+    }
+    altered = q.UNIT_NAMES[-1]
+    bodies[altered] = b"# changed unit"
+    assert q._unit_inventory()["unit:" + altered].sha256 == sha256(bodies[altered])
+
+
+def test_one_unreadable_unit_still_rejects_the_whole_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    q = api()
+
+    def systemctl(argv: list[str], **_kwargs: Any) -> Any:
+        if argv[1] == "show":
+            return SimpleNamespace(stdout=b"loaded\n")
+        if argv[2] == "agent-hub-api.service":
+            raise q.subprocess.TimeoutExpired(argv, 5)
+        return SimpleNamespace(stdout=b"[Service]\n")
+
+    monkeypatch.setattr(q.subprocess, "run", systemctl)
+    with pytest.raises(QualificationUnavailable, match="configuration_unit_unavailable"):
+        q._unit_inventory()
+
+
 def test_committed_installation_cannot_claim_qualification_units_still_absent() -> None:
     q = api()
     assert hasattr(q, "QUALIFICATION_UNIT_NAMES")

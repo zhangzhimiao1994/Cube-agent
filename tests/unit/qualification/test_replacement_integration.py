@@ -5,9 +5,14 @@ from typing import Any
 
 import pytest
 
-from agent_hub.qualification import bootstrap, replacement_io
+from agent_hub.qualification import bootstrap, publication, replacement_io
 from agent_hub.qualification.lifecycle import QualificationUnavailable
-from agent_hub.qualification.replacement import ReplacementIntent, make_intent
+from agent_hub.qualification.replacement import (
+    DurableReplacement,
+    ReplacementIntent,
+    ReplacementRejected,
+    make_intent,
+)
 from agent_hub.qualification.replacement_io import RootReplacementIO
 
 
@@ -57,6 +62,56 @@ def test_bootstrap_recovery_census_merges_both_namespace_owned_temps(monkeypatch
     assert census_calls and census_calls[0] == (intent,)
     assert targets['evidence'][intent.target_leaf] == intent.new
     assert records[intent.completion_name] == intent.completion_raw
+
+
+@pytest.mark.parametrize(
+    ('namespace', 'local_pending', 'completed_sibling'),
+    [('control', False, False), ('evidence', True, False), ('control', False, True)],
+)
+def test_publication_census_lists_each_namespace_once(
+    monkeypatch: pytest.MonkeyPatch,
+    namespace: str,
+    local_pending: bool,
+    completed_sibling: bool,
+) -> None:
+    control = make_intent('c' * 32, 'control:issuance.json', b'old', b'new')
+    evidence = make_intent('e' * 32, 'evidence:review-qualification-installation.json', b'old', b'new')
+    intents = (control, evidence) if local_pending else (evidence,)
+    records = {intent.name: intent.raw for intent in intents}
+    if completed_sibling:
+        records[evidence.completion_name] = evidence.completion_raw
+    temporaries = {(intent.namespace, intent.temporary): intent.new for intent in intents}
+    enumerated: list[str] = []
+    snapshots: list[tuple[object, ...]] = []
+
+    def list_records(adapter: RootReplacementIO) -> tuple[str, ...]:
+        enumerated.append(adapter.namespace)
+        return tuple(sorted(records))
+
+    monkeypatch.setattr(publication, 'harden_root_process', lambda: None)
+    monkeypatch.setattr(replacement_io, 'harden_root_process', lambda: None)
+    monkeypatch.setattr(RootReplacementIO, 'list_records', list_records)
+    monkeypatch.setattr(RootReplacementIO, 'read_record', lambda self, name: records.get(name))
+    monkeypatch.setattr(
+        RootReplacementIO, 'read_temporary', lambda self, name: temporaries.get((self.namespace, name))
+    )
+    io = publication.RootPublicationIO()
+    monkeypatch.setattr(io, '_require_issuer', lambda: None)
+    monkeypatch.setattr(io, '_configuration_snapshot', lambda: snapshots.append(io._replacement_owned))
+    engine = io._replacement_engine(namespace)
+    assert isinstance(engine, DurableReplacement)
+
+    if completed_sibling:
+        with pytest.raises(ReplacementRejected, match='replacement_completed_temporary'):
+            engine._inventory()
+        assert snapshots == []
+    else:
+        engine._inventory()
+        assert snapshots == [intents]
+        assert io._replacement_owned == ()
+
+    sibling = 'evidence' if namespace == 'control' else 'control'
+    assert enumerated == [namespace, sibling]
 
 
 def adapter(monkeypatch: pytest.MonkeyPatch) -> tuple[RootReplacementIO, ReplacementIntent, list[tuple[str, str]]]:

@@ -211,7 +211,10 @@ async def test_committed_prior_operation_is_settled_before_later_settings_requal
     # The old operation is settled readonly; only the later epoch gets a new op.
     from .test_requalify_order import Crash, World
 
-    world = World(api(), monkeypatch)
+    qualification = api()
+    world = World(qualification, monkeypatch)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(qualification, "datetime", SimpleNamespace(now=lambda _tz: now))
     world.crash_after_commit = True
     with pytest.raises(Crash):
         await world.run()
@@ -225,6 +228,7 @@ async def test_committed_prior_operation_is_settled_before_later_settings_requal
     assert 'fs-active' not in world.events and world.events.count('pg-commit') == 1
     world.control = {**world.control, 'epoch': previous.epoch + 1, 'state': 'REQUALIFICATION_REQUIRED'}
     world.live['system_settings']['channel_entry'] = 'newly-saved-channel'
+    now += timedelta(seconds=1)
     assert await world.run() == 'COMMITTED'
     following_head, following = ledger._head()
     assert following_head['phase'] == 'COMPLETED'

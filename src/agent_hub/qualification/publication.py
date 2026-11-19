@@ -247,25 +247,39 @@ class RootPublicationIO:
         _need(project_stable(view) == policy.configuration_files, 'publication_full_configuration_changed')
         return actual
 
-    def _replacement_census(self, owned: tuple[object,...]) -> None:
-        from .replacement import DurableReplacement, ReplacementIntent
-        # Both namespaces share the census. A pending evidence temp must be
-        # recognized even while the control engine has no pending operation.
-        combined: list[ReplacementIntent]=[]
-        for namespace in ('control','evidence'):
-            engine=self._replacement_engine(namespace)
-            assert isinstance(engine,DurableReplacement)
+    def _replacement_census(
+        self, owned: tuple[object, ...], *, source_namespace: str | None = None
+    ) -> None:
+        from .replacement import DurableReplacement
+
+        # A bound engine just validated its own temporaries. The bootstrap
+        # writer also calls this without a source, so discover both there.
+        combined: list[object] = []
+        for namespace in ('control', 'evidence'):
+            if namespace == source_namespace:
+                combined.extend(owned)
+                continue
+            engine = self._replacement_engine(namespace)
+            assert isinstance(engine, DurableReplacement)
             combined.extend(engine.owned_temporaries())
-        previous=self._replacement_owned
-        self._replacement_owned=tuple(combined)
-        try: self._configuration_snapshot()
-        finally: self._replacement_owned=previous
+        previous = self._replacement_owned
+        self._replacement_owned = tuple(combined)
+        try:
+            self._configuration_snapshot()
+        finally:
+            self._replacement_owned = previous
 
     def _replacement_engine(self, namespace: str) -> object:
         from .replacement import DurableReplacement
         from .replacement_io import RootReplacementIO
         if namespace not in self._replacement_engines:
-            self._replacement_engines[namespace]=DurableReplacement(RootReplacementIO(namespace,self._require_issuer,self._replacement_census))
+            self._replacement_engines[namespace] = DurableReplacement(
+                RootReplacementIO(
+                    namespace,
+                    self._require_issuer,
+                    lambda owned: self._replacement_census(owned, source_namespace=namespace),
+                )
+            )
         return self._replacement_engines[namespace]
 
     def _configuration_delta(self, before: object, namespace: RootNamespace, name: str, raw: bytes) -> None:

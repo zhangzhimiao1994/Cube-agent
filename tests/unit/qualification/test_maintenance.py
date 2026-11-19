@@ -112,6 +112,40 @@ async def test_crash_after_pointer_recovers_same_operation_without_issuer(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("save_seconds", [29, 31])
+async def test_slow_result_save_does_not_extend_publication_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, save_seconds: int,
+) -> None:
+    from agent_hub.qualification import maintenance
+    from agent_hub.qualification.lifecycle import QualificationUnavailable
+
+    service, io, _events, issuer = setup(tmp_path)
+    saved_at = datetime.now(UTC)
+    original = io.write_issuance
+    before = io.current_raw
+
+    def write(raw: bytes) -> None:
+        nonlocal saved_at
+        original(raw)
+        if json.loads(raw)["phase"] == "RESULT_SAVED":
+            saved_at += timedelta(seconds=save_seconds)
+
+    monkeypatch.setattr(maintenance, "datetime", SimpleNamespace(now=lambda _tz: saved_at))
+    monkeypatch.setattr(io, "write_issuance", write)
+    if save_seconds < 30:
+        assert await service.run() == "COMMITTED"
+        assert io.current_raw != before
+    else:
+        with pytest.raises(QualificationUnavailable, match="issuance_window"):
+            await service.run()
+        assert io.current_raw == before and io.journal() is None
+        assert json.loads(cast(bytes, io.head))["phase"] == "RESULT_SAVED"
+        assert await service.run(recover_only=True) == "ABORTED_STALE_NO_REISSUE"
+        assert io.current_raw == before and io.journal() is None
+    assert issuer.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_unknown_never_even_collects_or_changes_pointer(tmp_path: Path) -> None:
     service, io, events, issuer = setup(tmp_path)
     from agent_hub.qualification.issuance import IssuanceLedger

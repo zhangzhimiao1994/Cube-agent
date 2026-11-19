@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -321,27 +322,31 @@ def _systemctl_output(arguments: list[str]) -> bytes:
 
 
 def _unit_inventory() -> dict[str, ConfigurationNode]:
-    states = {
-        name: _systemctl_output(
+    def load_state(name: str) -> bytes:
+        return _systemctl_output(
             ["show", name, "--property=LoadState", "--value", "--no-pager"]
         )
-        for name in QUALIFICATION_UNIT_NAMES
-    }
-    _need(
-        set(states.values()) in ({b"not-found\n"}, {b"loaded\n"}),
-        "configuration_qualification_units_incomplete",
-    )
-    units: dict[str, ConfigurationNode] = {}
-    for name in UNIT_NAMES:
-        if states.get(name) == b"not-found\n":
-            units["unit:" + name] = ConfigurationNode(
-                "unit_absent", 0, 0, 0, sha256(states[name])
-            )
-        else:
-            units["unit:" + name] = ConfigurationNode(
+
+    # Every snapshot still reads each effective unit and hashes its exact bytes.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        states = dict(zip(QUALIFICATION_UNIT_NAMES,
+                          pool.map(load_state, QUALIFICATION_UNIT_NAMES), strict=True))
+        _need(
+            set(states.values()) in ({b"not-found\n"}, {b"loaded\n"}),
+            "configuration_qualification_units_incomplete",
+        )
+
+        def read_unit(name: str) -> ConfigurationNode:
+            if states.get(name) == b"not-found\n":
+                return ConfigurationNode("unit_absent", 0, 0, 0, sha256(states[name]))
+            return ConfigurationNode(
                 "unit", 0, 0, 0, sha256(_systemctl_output(["cat", name, "--no-pager"]))
             )
-    return units
+
+        return {
+            "unit:" + name: node
+            for name, node in zip(UNIT_NAMES, pool.map(read_unit, UNIT_NAMES), strict=True)
+        }
 
 
 def full_configuration_snapshot() -> ConfigurationSnapshot:
