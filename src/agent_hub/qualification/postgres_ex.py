@@ -474,8 +474,9 @@ class RootPostgresFinalizer(RootPostgresEX):
         self._expected_active_control = active_control(expected_active_control, tenant_id)
         self._saved_cleanup_identity = _cleanup_identity(saved_cleanup_identity)
         self._predecessor = predecessor
+        self._exclusive = predecessor is None
         # Synchronous filesystem validation holds the same SH frame and counts
-        # against the inherited wall deadline. Only native waits spend these
+        # against the supplied wall deadline. Only native waits spend these
         # five seconds, shared by startup, probes, and verified cleanup.
         self._io_seconds_remaining = 5.0
         # The original mutating tag is limited to two observations. The
@@ -483,10 +484,15 @@ class RootPostgresFinalizer(RootPostgresEX):
         self._saved_budget = _ProbeBudget()
         self._budget = _ProbeBudget(1)
         if predecessor is not None:
-            _need(type(predecessor) is RootPostgresEX and predecessor.deadline == deadline,
+            _need(type(predecessor) is RootPostgresEX,
                   'finalization_predecessor_changed')
             self._saved_budget = predecessor._budget
         self.application_name = 'agent-hub-qualification-final-' + str(os.getpid())
+
+    def _start_deadline(self) -> None:
+        # The caller has already pinned the service and original-claim limit.
+        # The writer's activation window only controls the mutating session.
+        _need(self._remaining() > 0, 'requalification_deadline')
 
     def _remaining(self) -> float:
         return min(super()._remaining(), self._io_seconds_remaining)
@@ -514,7 +520,7 @@ class RootPostgresFinalizer(RootPostgresEX):
         self._start_deadline()
         if self._predecessor is not None:
             self._predecessor._require()
-            _need(self._predecessor.cleanup_quiet_confirmed
+            _need(self._predecessor.committed and self._predecessor.cleanup_quiet_confirmed
                   and self._predecessor.export_cleanup_identity() == self._saved_cleanup_identity,
                   'finalization_predecessor_not_quiet')
         else:
@@ -526,7 +532,8 @@ class RootPostgresFinalizer(RootPostgresEX):
     def _begin_sql(self) -> bytes:
         from .requalification_sql import begin_finalization_sql
         return begin_finalization_sql(tenant_id=self.tenant_id, application_role=self.application_role,
-            owner_role=self.owner_role, expected_active_control=self._expected_active_control)
+            owner_role=self.owner_role, expected_active_control=self._expected_active_control,
+            exclusive=self._exclusive)
 
     def _snapshot_schema(self) -> str:
         return 'root-finalization-live-v1'
@@ -539,7 +546,8 @@ class RootPostgresFinalizer(RootPostgresEX):
         answer = await self._exchange(probe_finalization_sql(tenant_id=self.tenant_id,
             application_role=self.application_role, owner_role=self.owner_role,
             expected_active_control=self._expected_active_control,
-            transaction_id=cast(int, self.live['transaction_id']), backend_pid=cast(int, self.live['backend_pid'])))
+            transaction_id=cast(int, self.live['transaction_id']), backend_pid=cast(int, self.live['backend_pid']),
+            exclusive=self._exclusive))
         _need(answer.get('transaction_id') == self.live['transaction_id']
               and answer.get('backend_pid') == self.live['backend_pid']
               and answer.get('control') == self._expected_active_control, 'finalization_frame_changed')

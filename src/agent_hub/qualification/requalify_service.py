@@ -137,9 +137,8 @@ def _target_identity(claim: Claim, state: str) -> bytes:
 
 
 def _native_finalizer(io: RootPublicationIO, pg: RootPostgresEX, pending: PendingActivation,
-                      *, predecessor: RootPostgresEX | None) -> RootPostgresFinalizer:
+                      *, predecessor: RootPostgresEX | None, deadline: float) -> RootPostgresFinalizer:
     from .postgres_ex import RootPostgresFinalizer
-    deadline = pg.deadline if predecessor is not None else asyncio.get_running_loop().time() + 5
     return RootPostgresFinalizer(database=pg.database, application_role=pg.application_role,
         owner_role=pg.owner_role, tenant_id=pending.policy.tenant_id,
         expected_active_control=pending.expected_active_control,
@@ -451,7 +450,7 @@ def _pending_from_ledger(io: RootPublicationIO, store: RootFileStore) -> Pending
     base, _ = store.installation()
     ledger = IssuanceLedger(io, max_lifetime_seconds=base.max_lifetime_seconds)
     head, claim = ledger._head()
-    _need(head['phase'] == 'PREPARED', 'requalification_pending_phase')
+    _need(head['phase'] in {'PREPARED', 'COMPLETED'}, 'requalification_pending_phase')
     result = ledger.load_result()
     context = result.get('requalification_context')
     _need(type(context) is dict and set(context) == _CONTEXT_FIELDS,
@@ -498,7 +497,8 @@ def _pending_from_ledger(io: RootPublicationIO, store: RootFileStore) -> Pending
     _need(_identity_bytes(store) in {negative, _target_identity(claim, 'ACTIVE'),
           _target_identity(claim, 'REQUALIFICATION_REQUIRED')},
           'requalification_pending_identity')
-    ledger._bound_publication(head, claim)
+    _need(ledger._bound_publication(head, claim)['phase'] == 'COMMITTED',
+          'requalification_pending_publication')
     return PendingActivation(claim, policy, context, current_raw, evidence, active)
 
 
@@ -527,11 +527,44 @@ def _cleanup_failure(io: RootPublicationIO, store: RootFileStore, frame: object)
     raise QualificationUnavailable('requalification_cleanup_unconfirmed')
 
 
+def _expire_finalization(io: RootPublicationIO, store: RootFileStore,
+                         ledger: IssuanceLedger, pending: PendingActivation) -> str:
+    # Preserve the committed database/publication evidence and the exact claim.
+    # A restarted or rolled-back wall clock must not revive this activation.
+    _persist_requal(io, store)
+    head, claim = ledger._head()
+    _need(claim == pending.claim and head['phase'] in {'PREPARED', 'COMPLETED'},
+          'requalification_pending_phase')
+    if head['reason'] != 'finalization_window_expired':
+        head['reason'] = 'finalization_window_expired'
+        ledger._write(head)
+    return 'FINALIZATION_EXPIRED'
+
+
 async def _finish_pending(io: RootPublicationIO, store: RootFileStore, pg: RootPostgresEX,
-                           *, predecessor: RootPostgresEX | None) -> str:
+                           *, predecessor: RootPostgresEX | None, deadline: float) -> str:
     pending = _pending_from_ledger(io, store)
-    finalizer = _native_finalizer(io, pg, pending, predecessor=predecessor)
     ledger = IssuanceLedger(io, max_lifetime_seconds=pending.policy.max_lifetime_seconds)
+    head, _ = ledger._head()
+    if head['reason'] == 'finalization_window_expired':
+        return 'FINALIZATION_EXPIRED'
+    # A crash can land the immutable audit before replacing the head.
+    if io.has_issuance_audit(_canonical({**head, 'reason': 'finalization_window_expired'})):
+        return _expire_finalization(io, store, ledger, pending)
+    target = _target_identity(pending.claim, 'ACTIVE')
+    if _identity_bytes(store) == target:
+        # Older maintenance could leave ACTIVE at a crash before finalization.
+        # Close that gate before attempting to prove the same saved operation.
+        _persist_requal(io, store)
+    clock = asyncio.get_running_loop().time
+    observed_at = datetime.now(UTC)
+    if not pending.claim.issued_at <= observed_at < pending.claim.valid_until:
+        return _expire_finalization(io, store, ledger, pending)
+    claimed_deadline = clock() + (pending.claim.valid_until - observed_at).total_seconds()
+    # Reserve time within the existing service window for the final durable
+    # identity CAS and readback, measured at ~13s on the native fixture.
+    finalizer = _native_finalizer(io, pg, pending, predecessor=predecessor,
+                                  deadline=min(deadline - 20.0, claimed_deadline))
     try:
         async with finalizer as held:
             await held.probe()
@@ -539,18 +572,11 @@ async def _finish_pending(io: RootPublicationIO, store: RootFileStore, pg: RootP
                   'requalification_final_control')
             _need(io.current() == pending.current, 'requalification_final_current')
             _static(pending.policy)
-            await held.probe()
-            _need(datetime.now(UTC) < pending.claim.valid_until, 'requalification_original_window_expired')
             before = _identity_bytes(store)
-            target = _target_identity(pending.claim, 'ACTIVE')
-            _need(before in {_context_negative(pending.context), target,
+            _need(before in {_context_negative(pending.context),
                   _target_identity(pending.claim, 'REQUALIFICATION_REQUIRED')},
                   'requalification_final_negative_cas')
-            writer = _writer(io)
-            writer.operation_id = pending.claim.operation_id
-            writer.put(store.control, 'identity.json', target, replace=True)
-            _need(_identity_bytes(store) == target and io.current() == pending.current
-                  and io.evidence(sha256(pending.evidence)) == pending.evidence,
+            _need(io.evidence(sha256(pending.evidence)) == pending.evidence,
                   'requalification_final_readback')
             await held.probe()
             ledger.complete()
@@ -560,8 +586,23 @@ async def _finish_pending(io: RootPublicationIO, store: RootFileStore, pg: RootP
         raise
     if finalizer.cleanup_unknown or not finalizer.cleanup_quiet_confirmed:
         return _cleanup_failure(io, store, finalizer)
-    return 'COMMITTED'
 
+    # A kill before this point leaves the identity closed. Application writers
+    # may now win the PG fence, but every consumer independently takes the
+    # live shared fence and requires the exact activated epoch and policy.
+    if clock() >= claimed_deadline or not pending.claim.issued_at <= datetime.now(UTC) < pending.claim.valid_until:
+        return _expire_finalization(io, store, ledger, pending)
+    _need(clock() < deadline, 'requalification_deadline')
+    _need(_identity_bytes(store) == before and io.current() == pending.current
+          and io.evidence(sha256(pending.evidence)) == pending.evidence,
+          'requalification_final_readback')
+    writer = _writer(io)
+    writer.operation_id = pending.claim.operation_id
+    writer.put(store.control, 'identity.json', target, replace=True)
+    _need(_identity_bytes(store) == target, 'requalification_final_readback')
+    if clock() >= claimed_deadline or not pending.claim.issued_at <= datetime.now(UTC) < pending.claim.valid_until:
+        return _expire_finalization(io, store, ledger, pending)
+    return 'COMMITTED'
 
 async def _settle_superseded(io: RootPublicationIO, store: RootFileStore,
                              pg: RootPostgresEX, ledger: IssuanceLedger,
@@ -617,7 +658,8 @@ treated as proof of a prior COMMIT. No records are rendered by this settlement.
     await pg.probe()
     _static(policy)
     pending = _pending_from_ledger(io, store)
-    observer = _native_finalizer(io, pg, pending, predecessor=None)
+    observer = _native_finalizer(io, pg, pending, predecessor=None,
+                                 deadline=asyncio.get_running_loop().time() + 5.0)
     await observer.verify_saved_cleanup()
     await pg.probe()
     ledger._bound_publication(head, claim)
@@ -635,8 +677,11 @@ def _terminal_unknown(io: RootPublicationIO, store: RootFileStore) -> bool:
 
 async def requalify_held(io: RootPublicationIO, *, database: str, application_role: str,
                          owner_role: str, unix_socket: str | None = None, port: int = 5432,
-                         recover_only: bool = False) -> str:
+                         recover_only: bool = False, deadline: float | None = None) -> str:
     """Caller already owns issuer EX; never acquire a nested issuer scope."""
+    if deadline is None:
+        from .service import MAINTENANCE_TIMEOUT_SECONDS
+        deadline = asyncio.get_running_loop().time() + MAINTENANCE_TIMEOUT_SECONDS
     io._require_issuer()
     async with RootIdentityBackend().exclusive() as identity:
         if identity.state == 'HELD_UNKNOWN':
@@ -654,7 +699,8 @@ async def requalify_held(io: RootPublicationIO, *, database: str, application_ro
             if io.issuance() is not None:
                 ledger = IssuanceLedger(io, max_lifetime_seconds=base.max_lifetime_seconds)
                 head, claim = ledger._head()
-                if head['phase'] == 'PREPARED':
+                if head['phase'] == 'PREPARED' or (
+                    head['phase'] == 'COMPLETED' and identity.state == 'REQUALIFICATION_REQUIRED'):
                     previous = parse_manifest(claim.expected_manifest)
                     # A same-policy renewal is settled by maintenance. A saved
                     # requalification context still requires the PG finalizer.
@@ -663,7 +709,7 @@ async def requalify_held(io: RootPublicationIO, *, database: str, application_ro
                         pending = _pending_from_ledger(io, store)
                         _need(control == pending.expected_active_control,
                               'requalification_recovery_active_control')
-                        return await _finish_pending(io, store, pg, predecessor=None)
+                        return await _finish_pending(io, store, pg, predecessor=None, deadline=deadline)
                     renewal = claim
             policy, digest = store.effective_installation()
             _need(control.get('policy_sha256') == digest == identity.policy_sha256
@@ -706,14 +752,14 @@ async def requalify_held(io: RootPublicationIO, *, database: str, application_ro
             return _cleanup_failure(io, store, pg)
         if isinstance(outcome, PendingActivation):
             _need(pg.committed, 'requalification_commit_unconfirmed')
-            return await _finish_pending(io, store, pg, predecessor=pg)
+            return await _finish_pending(io, store, pg, predecessor=pg, deadline=deadline)
         return outcome
 
 
 async def requalify(*, database: str, application_role: str, owner_role: str,
                      unix_socket: str | None = None, port: int = 5432,
-                     recover_only: bool = False) -> str:
+                     recover_only: bool = False, deadline: float | None = None) -> str:
     """Explicit installed service call; importing this module performs no IO."""
     async with RootPublicationIO() as io:
         return await requalify_held(io, database=database, application_role=application_role,
-            owner_role=owner_role, unix_socket=unix_socket, port=port, recover_only=recover_only)
+            owner_role=owner_role, unix_socket=unix_socket, port=port, recover_only=recover_only, deadline=deadline)

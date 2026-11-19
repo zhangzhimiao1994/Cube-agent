@@ -26,6 +26,8 @@ from .provenance import OriginalChainVerifier, RootProofRepository
 from .publication import RootPublicationIO, harden_root_process
 from .store import RootFileStore, RootNamespace
 
+MAINTENANCE_TIMEOUT_SECONDS = 240
+
 SERVICE_UNIT = '''[Unit]
 Description=Agent Hub same-installed qualification maintenance
 After=network.target postgresql.service
@@ -78,6 +80,7 @@ def database_url(raw: bytes) -> URL:
 
 
 async def maintain(*, recover_only: bool = False) -> str:
+    deadline = asyncio.get_running_loop().time() + MAINTENANCE_TIMEOUT_SECONDS
     # Explicit Root hardening remains before the first credential read even
     # though requalification now runs before the expiry-only issuer scope.
     harden_root_process()
@@ -95,7 +98,7 @@ async def maintain(*, recover_only: bool = False) -> str:
         _need(socket is None or type(socket) is str,'maintenance_database_socket')
         assert socket is None or isinstance(socket,str)
         outcome=await requalify(database=database,application_role=application_role,owner_role=owner,
-            unix_socket=socket,port=url.port or 5432,recover_only=recover_only)
+            unix_socket=socket,port=url.port or 5432,recover_only=recover_only,deadline=deadline)
         if outcome!='NOT_REQUIRED': return outcome
     finally:
         await owner_engine.dispose()
@@ -131,7 +134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = asyncio.run(maintain(recover_only=args.recover_only))
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':result}))
-        return 2 if result == 'HELD_UNKNOWN' else 0
+        return 2 if result == 'HELD_UNKNOWN' else 1 if result == 'FINALIZATION_EXPIRED' else 0
     except Exception:  # noqa: BLE001 - bounded diagnostics only, never traceback/URL/source.
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':'BLOCKED',
                           'code':'qualification_unavailable'}))

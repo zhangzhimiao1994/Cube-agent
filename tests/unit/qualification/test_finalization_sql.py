@@ -54,3 +54,26 @@ def test_probe_rechecks_original_readonly_transaction_sh_and_control_without_rel
     assert "transaction_read_only" in raw
     assert not any(word in raw for word in ('BEGIN;', 'BEGIN READ', 'COMMIT;', 'FOR UPDATE', 'pg_advisory_xact_lock'))
     assert database_packet._roles_sql('app', 'guard', 'postgres') in raw
+
+
+def test_recovery_finalizer_uses_readonly_ex_and_probes_the_same_lock() -> None:
+    expected = active()
+    shared = sql.begin_finalization_sql(tenant_id=TENANT, application_role='app', owner_role='guard',
+                                        expected_active_control=expected)
+    exclusive = sql.begin_finalization_sql(tenant_id=TENANT, application_role='app', owner_role='guard',
+                                           expected_active_control=expected, exclusive=True)
+    assert exclusive == shared.replace(b'pg_advisory_xact_lock_shared(', b'pg_advisory_xact_lock(')
+    assert exclusive.startswith(b'BEGIN READ ONLY;')
+    assert b"SET LOCAL statement_timeout='4000ms';" in exclusive
+    assert b"SET LOCAL lock_timeout='4000ms';" in exclusive
+    assert exclusive.index(b'pg_advisory_xact_lock(1363953233,17)') < exclusive.index(b'transaction_read_only')
+
+    shared_probe = sql.probe_finalization_sql(tenant_id=TENANT, application_role='app', owner_role='guard',
+        expected_active_control=expected, transaction_id=123, backend_pid=456)
+    exclusive_probe = sql.probe_finalization_sql(tenant_id=TENANT, application_role='app', owner_role='guard',
+        expected_active_control=expected, transaction_id=123, backend_pid=456, exclusive=True)
+    assert exclusive_probe == shared_probe.replace(b"l.mode='ShareLock'", b"l.mode='ExclusiveLock'").replace(
+        b'finalization_sh_not_held', b'finalization_ex_not_held')
+    for guard in (b'txid_current()=123', b'pg_backend_pid()=456', b'objsubid=2', b'l.granted'):
+        assert guard in exclusive_probe
+    assert b'pg_advisory_xact_lock' not in exclusive_probe

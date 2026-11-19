@@ -159,8 +159,11 @@ class IssuanceLedger:
             _digest(data["evidence_sha256"])
         else:
             _need(data["evidence_sha256"] is None, "issuance_head_shape")
-        _need(data["reason"] in (None, "result_stale", "publication_aborted", "unknown"),
-              "issuance_reason")
+        _need(
+            data["reason"] in (None, "result_stale", "publication_aborted", "unknown")
+            or (data["reason"] == "finalization_window_expired" and data["phase"] in {"PREPARED", "COMPLETED"}),
+            "issuance_reason",
+        )
         if data["phase"] in {"RESULT_SAVED", "PREPARED", "COMPLETED", "ABORTED"}:
             _need(data["result_sha256"] is not None, "issuance_result_missing")
         if data["phase"] in {"PREPARED", "COMPLETED"}:

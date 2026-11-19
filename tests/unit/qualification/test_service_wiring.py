@@ -1,6 +1,7 @@
 """Real maintain dispatch and held-frame call order; modeled Root/SQL boundary."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -109,7 +110,13 @@ async def test_installed_timer_entry_consumes_requal_api_and_recovers_inside_act
     monkeypatch.setattr(service, 'NativeLiveCollector', lambda p, a: (p, a))
     monkeypatch.setattr(service, 'OnlineIssuer', lambda a, p: (a, p))
     monkeypatch.setattr(service, 'MaintenanceService', Maintenance)
+    clock = asyncio.get_running_loop().time
+    entered = clock()
     result = await service.maintain(recover_only=True)
+    assert len(arguments) == 1
+    deadline = arguments[0].pop('deadline')
+    assert entered + service.MAINTENANCE_TIMEOUT_SECONDS <= deadline <= clock() + service.MAINTENANCE_TIMEOUT_SECONDS
+    assert f'TimeoutStartSec={service.MAINTENANCE_TIMEOUT_SECONDS}\n' in service.SERVICE_UNIT
     assert arguments == [{'database': 'db', 'application_role': 'app', 'owner_role': 'guard_owner',
         'unix_socket': '/var/run/postgresql', 'port': 5432, 'recover_only': True}]
     assert result == ('COMMITTED' if outcome == 'COMMITTED' else 'RECOVERED')

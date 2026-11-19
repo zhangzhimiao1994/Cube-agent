@@ -425,6 +425,7 @@ async def test_busy_then_quiet_predecessor_can_finish_same_operation_readonly_ta
     pg._group, pg._process_start_ticks = 12, 34
     pg.live = {'backend_pid': 56, 'transaction_id': 78}
     original_identity = pg.export_cleanup_identity()
+    pg.committed = True
     outputs = iter((b'busy', b'quiet', b'quiet'))
     observer_count = 0
     writes: list[bytes] = []

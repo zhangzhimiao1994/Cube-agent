@@ -384,14 +384,16 @@ def _finalization_snapshot(tenant: UUID) -> str:
 
 
 def begin_finalization_sql(*, tenant_id: UUID, application_role: str, owner_role: str,
-                           expected_active_control: Mapping[str, object]) -> bytes:
-    """Root-only READ ONLY SH frame while FS is REQUAL; no activation writes."""
+                           expected_active_control: Mapping[str, object],
+                           exclusive: bool = False) -> bytes:
+    """Root-only READ ONLY frame while FS is REQUAL; no activation writes."""
     tenant, app, owner = _uuid(tenant_id), _role(application_role), _role(owner_role)
     _need(len({app, owner, 'postgres'}) == 3, 'database_roles_not_independent')
     expected = active_control(expected_active_control, tenant_id)
     snapshot = _finalization_snapshot(tenant)
+    lock = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
     body = (
-        _privileged() + f"PERFORM pg_advisory_xact_lock_shared({LOCK_CLASS},{LOCK_OBJECT});\n"
+        _privileged() + f"PERFORM {lock}({LOCK_CLASS},{LOCK_OBJECT});\n"
         + _finalization_invariants(app, owner, expected)
         + _condition(f"SELECT count(*)=1 FROM public.agent_hub_config_revisions "
                      f"WHERE tenant_id='{tenant}'::uuid AND status='published'", 'requalification_catalog_ambiguous')
@@ -421,13 +423,15 @@ def begin_finalization_sql(*, tenant_id: UUID, application_role: str, owner_role
 
 def probe_finalization_sql(*, tenant_id: UUID, application_role: str, owner_role: str,
                            expected_active_control: Mapping[str, object],
-                           transaction_id: int, backend_pid: int) -> bytes:
-    """Validate the SAME readonly transaction/SH, without lock reacquisition."""
+                           transaction_id: int, backend_pid: int, exclusive: bool = False) -> bytes:
+    """Validate the same readonly transaction and held lock mode without reacquisition."""
     expected = active_control(expected_active_control, tenant_id)
     app, owner = _role(application_role), _role(owner_role)
     _need(len({app, owner, 'postgres'}) == 3, 'database_roles_not_independent')
     txid = _epoch(transaction_id)
     _need(type(backend_pid) is int and 0 < backend_pid <= 2**31 - 1, 'requalification_backend_pid')
+    lock_mode = 'ExclusiveLock' if exclusive else 'ShareLock'
+    lock_error = 'finalization_ex_not_held' if exclusive else 'finalization_sh_not_held'
     body = (_finalization_invariants(app, owner, expected)
             + _condition(f"pg_catalog.txid_current()={txid} AND pg_catalog.pg_backend_pid()={backend_pid}",
                          'requalification_transaction_changed')
@@ -435,6 +439,6 @@ def probe_finalization_sql(*, tenant_id: UUID, application_role: str, owner_role
                          "AND l.locktype='advisory' "
                          f"AND l.classid={LOCK_CLASS}::oid AND l.objid={LOCK_OBJECT}::oid AND l.objsubid=2 "
                          "AND l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()) "
-                         "AND l.mode='ShareLock' AND l.granted)", 'finalization_sh_not_held'))
+                         f"AND l.mode='{lock_mode}' AND l.granted)", lock_error))
     return (_SEARCH + _do(body, 'DECLARE actual_control jsonb;\n')
             + _output('root-finalization-probe-v1')).encode('ascii')

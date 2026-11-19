@@ -79,11 +79,11 @@ async def test_public_entry_passes_exact_context_once_and_preserves_recover_only
     monkeypatch.setattr(q, "RootPublicationIO", IO)
     monkeypatch.setattr(q, "requalify_held", held)
     result = await q.requalify(database="fixture", application_role="app", owner_role="owner",
-                              unix_socket="/run/postgresql", port=5433, recover_only=True)
+                              unix_socket="/run/postgresql", port=5433, recover_only=True, deadline=90.0)
     assert result == "NOT_REQUIRED"
     assert calls == ["issuer-enter", {"database": "fixture", "application_role": "app",
                      "owner_role": "owner", "unix_socket": "/run/postgresql", "port": 5433,
-                     "recover_only": True}, "issuer-exit"]
+                     "recover_only": True, "deadline": 90.0}, "issuer-exit"]
 
 
 class MemoryIO:

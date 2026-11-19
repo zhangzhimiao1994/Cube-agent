@@ -76,6 +76,8 @@ class World:
         self.events: list[str] = []
         self.ex_held = False
         self.sh_held = False
+        self.readonly_quiet = False
+        self.crash_before_readonly_quiet = False
         self.spawns = 0
         self.renders: list[str] = []
         self.pg: Any = None
@@ -152,7 +154,7 @@ class World:
                     assert {k:v for k,v in body.items() if k!='state'} == {k:v for k,v in before.items() if k!='state'}
                     world.events.append('durable-negative')
                 elif body['state'] == 'ACTIVE':
-                    assert world.pg.cleanup_quiet_confirmed and world.sh_held
+                    assert world.pg.cleanup_quiet_confirmed and world.readonly_quiet and not world.sh_held
                     world.events.append('fs-active')
                 else:
                     assert body['state'] == 'HELD_UNKNOWN'
@@ -250,7 +252,11 @@ class World:
             async def __aexit__(self, *exc: object) -> None:
                 world.sh_held = False
                 self.cleanup_unknown = world.finalizer_unknown
+                if world.crash_before_readonly_quiet:
+                    world.crash_before_readonly_quiet = False
+                    raise Crash('model crash before readonly quiet')
                 self.cleanup_quiet_confirmed = not world.finalizer_unknown
+                world.readonly_quiet = self.cleanup_quiet_confirmed
                 world.events.append('readonly-close')
 
         class Verifier:
@@ -299,12 +305,12 @@ class World:
         monkeypatch.setattr(q, 'OriginalChainVerifier', Verifier)
         monkeypatch.setattr(q, 'RootProofRepository', lambda policy: object())
         monkeypatch.setattr(q, '_render', render)
-        monkeypatch.setattr(q, '_native_finalizer', lambda io, pg, pending, *, predecessor: Finalizer(pending, predecessor), raising=False)
+        monkeypatch.setattr(q, '_native_finalizer', lambda io, pg, pending, *, predecessor, deadline: Finalizer(pending, predecessor), raising=False)
         monkeypatch.setattr(world.io, 'mark_cleanup_unknown', marker)
 
-    async def run(self, *, recover_only: bool = False) -> str:
+    async def run(self, *, recover_only: bool = False, deadline: float | None = None) -> str:
         return cast(str, await self.q.requalify_held(self.io, database='fixture', application_role='app',
-                                                   owner_role='owner', recover_only=recover_only))
+                                                   owner_role='owner', recover_only=recover_only, deadline=deadline))
 
 
 class Crash(BaseException):
@@ -340,13 +346,13 @@ async def test_existing_negative_requires_file_and_directory_durability_before_s
 
 
 @pytest.mark.asyncio
-async def test_negative_precedes_writable_spawn_active_waits_for_quiet_and_sh(
+async def test_negative_precedes_writable_spawn_active_waits_for_both_sessions_quiet(
     api: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     world = World(api, monkeypatch)
     assert await world.run() == 'COMMITTED'
     assert world.events.index('durable-negative') < world.events.index('writable-spawn')
-    assert world.events.index('pg-commit') < world.events.index('mutating-quiet') < world.events.index('readonly-sh') < world.events.index('fs-active')
+    assert world.events.index('pg-commit') < world.events.index('mutating-quiet') < world.events.index('readonly-sh') < world.events.index('readonly-close') < world.events.index('fs-active')
     assert len(world.renders) == 1 and world.spawns == 1
     assert IssuanceLedger(world.io, max_lifetime_seconds=21600)._head()[0]['phase'] == 'COMPLETED'
 
@@ -402,6 +408,77 @@ async def test_commit_crash_recovers_only_original_operation_readonly(
 
 
 @pytest.mark.asyncio
+async def test_crash_after_ledger_complete_before_readonly_quiet_recovers_original(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = World(api, monkeypatch)
+    world.crash_before_readonly_quiet = True
+    with pytest.raises(Crash, match='before readonly quiet'):
+        await world.run()
+    ledger = IssuanceLedger(world.io, max_lifetime_seconds=21600)
+    head, claim = ledger._head()
+    saved = world.io.read_result(claim.operation_id)
+    assert head['phase'] == 'COMPLETED'
+    assert not world.readonly_quiet and 'fs-active' not in world.events
+    assert _object(world.identity, 16384)['state'] == 'REQUALIFICATION_REQUIRED'
+
+    assert await world.run(recover_only=True) == 'COMMITTED'
+    assert ledger._head()[1] == claim and world.io.read_result(claim.operation_id) == saved
+    assert world.spawns == 1 and world.renders == [claim.operation_id]
+    assert world.events.index('readonly-close') < world.events.index('fs-active')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('interrupt_after_audit', [False, True])
+async def test_expired_after_known_quiet_stays_negative_on_wall_clock_rollback(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch, interrupt_after_audit: bool,
+) -> None:
+    world = World(api, monkeypatch)
+    observation_time = start = datetime.now(UTC)
+    clock = SimpleNamespace(now=lambda _tz: observation_time)
+    monkeypatch.setattr(api, 'datetime', clock)
+    monkeypatch.setattr(issuance, 'datetime', clock)
+    finish = IssuanceLedger.complete
+
+    def expire(ledger: IssuanceLedger) -> None:
+        nonlocal observation_time
+        finish(ledger)
+        _, claim = ledger._head()
+        observation_time = claim.valid_until
+
+    monkeypatch.setattr(IssuanceLedger, 'complete', expire)
+    if interrupt_after_audit:
+        write = world.io.write_issuance
+
+        def crash_after_expiry_audit(raw: bytes) -> None:
+            if _object(raw, 65536)['reason'] == 'finalization_window_expired':
+                world.io.issuance_audit.append(raw)
+                raise Crash('after expiry audit')
+            write(raw)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(world.io, 'write_issuance', crash_after_expiry_audit)
+            with pytest.raises(Crash, match='after expiry audit'):
+                await world.run()
+    else:
+        assert await world.run() == 'FINALIZATION_EXPIRED'
+    ledger = IssuanceLedger(world.io, max_lifetime_seconds=21600)
+    head, claim = ledger._head()
+    assert head['phase'] == 'COMPLETED'
+    assert head['reason'] == (None if interrupt_after_audit else 'finalization_window_expired')
+    assert world.readonly_quiet and 'fs-active' not in world.events
+    assert _object(world.identity, 16384)['state'] == 'REQUALIFICATION_REQUIRED'
+    saved = world.io.read_result(claim.operation_id)
+
+    monkeypatch.setattr(IssuanceLedger, 'complete', finish)
+    observation_time = start + timedelta(seconds=1)
+    assert await world.run(recover_only=True) == 'FINALIZATION_EXPIRED'
+    assert ledger._head() == ({**head, 'reason': 'finalization_window_expired'}, claim)
+    assert world.io.read_result(claim.operation_id) == saved
+    assert world.renders == [claim.operation_id] and world.spawns == 1
+
+
+@pytest.mark.asyncio
 async def test_active_noop_keeps_identity_bytes_and_never_opens_mutating_session(
     api: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -430,7 +507,7 @@ async def test_readonly_tail_unknown_is_unconfirmed_and_does_not_revive_operatio
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_fs_cas_recovers_same_record_without_mutating_pg(
+async def test_crash_at_final_fs_cas_leaves_completed_operation_without_replay(
     api: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     world = World(api, monkeypatch)
@@ -440,8 +517,8 @@ async def test_ambiguous_fs_cas_recovers_same_record_without_mutating_pg(
     ledger = IssuanceLedger(world.io, max_lifetime_seconds=21600)
     head, claim = ledger._head()
     saved = world.io.read_result(claim.operation_id)
-    assert head['phase'] == 'PREPARED' and _object(world.identity, 16384)['state'] == 'ACTIVE'
-    assert await world.run(recover_only=True) == 'COMMITTED'
+    assert head['phase'] == 'COMPLETED' and _object(world.identity, 16384)['state'] == 'ACTIVE'
+    assert await world.run(recover_only=True) == 'NOT_REQUIRED'
     assert ledger._head()[1] == claim and world.io.read_result(claim.operation_id) == saved
     assert world.renders == [claim.operation_id] and world.spawns == 1
 
@@ -598,8 +675,11 @@ async def test_saved_result_with_requal_db_rejects_new_session_without_reactivat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('remaining_service_seconds, claim_limited', [
+    (90.0, False), (45.0, False), (90.0, True),
+])
 async def test_actual_caller_finishes_sameop_after_native_busy_quiet_and_readonly_tail(
-    api: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch, remaining_service_seconds: float, claim_limited: bool,
 ) -> None:
     """Real caller/ledger and native cleanup classes; pipes/Root/SQL are models."""
     native_factory = api._native_finalizer
@@ -618,6 +698,32 @@ async def test_actual_caller_finishes_sameop_after_native_busy_quiet_and_readonl
             filesystem_seconds = 15.557  # Duration observed in the installed service.
         return result
 
+    complete = IssuanceLedger.complete
+    finish_pending = api._finish_pending
+
+    async def near_expiry(*args: object, **kwargs: object) -> str:
+        _, claim = IssuanceLedger(world.io, max_lifetime_seconds=21600)._head()
+        observation_time = claim.valid_until - timedelta(seconds=45)
+
+        class WallClock(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> datetime:
+                return observation_time
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(api, 'datetime', WallClock)
+            return cast(str, await finish_pending(*args, **kwargs))
+
+    if claim_limited:
+        monkeypatch.setattr(api, '_finish_pending', near_expiry)
+
+    def slow_complete(ledger: IssuanceLedger) -> None:
+        nonlocal filesystem_seconds
+        complete(ledger)
+        assert world.sh_held
+        filesystem_seconds = 48.651  # Observed commit to durable completion.
+
+    monkeypatch.setattr(IssuanceLedger, 'complete', slow_complete)
     monkeypatch.setattr(api, '_static', slow_final_static)
     monkeypatch.setattr(loop, 'time', lambda: monotonic() + filesystem_seconds)
     original: pgmod.RootPostgresEX | None = None
@@ -675,6 +781,7 @@ async def test_actual_caller_finishes_sameop_after_native_busy_quiet_and_readonl
     async def close_final(self: pgmod.RootPostgresFinalizer, *exc: object) -> None:
         try:
             await final_exit(self, *exc)
+            world.readonly_quiet = self.cleanup_quiet_confirmed
         finally:
             world.sh_held = False
 
@@ -701,15 +808,28 @@ async def test_actual_caller_finishes_sameop_after_native_busy_quiet_and_readonl
     monkeypatch.setattr(pgmod.RootPostgresFinalizer, '__aexit__', close_final)
     monkeypatch.setattr(api, '_native_finalizer', native_factory)
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    assert await world.run() == 'COMMITTED'
+    deadline = monotonic() + remaining_service_seconds
+    result = await world.run(deadline=deadline)
     head, claim = IssuanceLedger(world.io, max_lifetime_seconds=21600)._head()
-    assert claim is not None and head['phase'] == 'COMPLETED' and world.renders == [claim.operation_id]
+    assert claim is not None and world.renders == [claim.operation_id] and world.spawns == 1
     assert original is not None and final is not None
-    assert original.cleanup_quiet_confirmed and final.cleanup_quiet_confirmed
-    assert original._budget.remaining == final._budget.remaining == 0
-    assert final.deadline == original.deadline and observed == [b'busy', b'quiet', b'quiet']
-    assert world.spawns == 1 and _object(world.identity, 16384)['state'] == 'ACTIVE'
+    assert original.cleanup_quiet_confirmed and original._budget.remaining == 0
+    assert final.deadline <= deadline - 20.0
+    if claim_limited:
+        assert final.deadline < deadline - 20.0
+    else:
+        assert final.deadline == deadline - 20.0
     assert writes[0].startswith(b'BEGIN READ ONLY;') and not any(b'UPDATE ' in raw for raw in writes)
+    if remaining_service_seconds == 45.0 or claim_limited:
+        assert result == 'HELD_UNKNOWN' and head['phase'] == 'HELD_UNKNOWN'
+        assert final.cleanup_marker_confirmed and not final.cleanup_quiet_confirmed
+        assert _object(world.identity, 16384)['state'] == 'HELD_UNKNOWN'
+        assert observed == [b'busy', b'quiet']
+    else:
+        assert result == 'COMMITTED' and head['phase'] == 'COMPLETED'
+        assert final.cleanup_quiet_confirmed and final._budget.remaining == 0
+        assert _object(world.identity, 16384)['state'] == 'ACTIVE'
+        assert observed == [b'busy', b'quiet', b'quiet']
 
 
 @pytest.mark.asyncio
@@ -725,7 +845,7 @@ async def test_cancelled_unknown_cleanup_with_failed_marker_restores_negative_an
     else:
         world.finalizer_unknown = True
         factory = api._native_finalizer
-        frame_type = type(factory(world.io, None, None, predecessor=None))
+        frame_type = type(factory(world.io, None, None, predecessor=None, deadline=0.0))
     original_exit = frame_type.__aexit__
 
     async def cancelled_exit(self: Any, *exc: object) -> None:
