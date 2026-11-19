@@ -26,6 +26,7 @@ from agent_hub.qualification.lifecycle import (
     parse_manifest,
     sha256,
 )
+from agent_hub.qualification.provenance import VerifiedAncestry
 from agent_hub.qualification.store import (
     InstallationPolicy,
     parse_policy,
@@ -259,15 +260,26 @@ class World:
                 world.readonly_quiet = self.cleanup_quiet_confirmed
                 world.events.append('readonly-close')
 
+        normal = ModuleType('model_normal_issuer')
+        source = {'revision': self.base.revision}
+        proofs = {'native': {'verified': True}}
+        normal.__dict__.update(chain=lambda request, original: (source, {}, proofs),
+                               mapping=lambda verified: {'checks': list(verified)})
+        self.ancestry = VerifiedAncestry(
+            {'revision': self.base.revision, 'valid_until': expiry.isoformat(),
+             'artifacts': {'a' * 64: 'model receipt'}},
+            source, proofs, {}, normal, ModuleType('model_original_issuer'),
+        )
+
         class Verifier:
             def __init__(self, *args: object) -> None:
                 pass
 
-            def verify_installed(self) -> object:
-                return object()
+            def verify_installed(self) -> VerifiedAncestry:
+                return world.ancestry
 
         def render(ancestry: object, policy: InstallationPolicy, claim: Any,
-                   live: object, package_sha: str) -> dict[str, object]:
+                   live: object, package_sha: str, **kwargs: object) -> dict[str, object]:
             assert IssuanceLedger(world.io, max_lifetime_seconds=21600)._head()[0]['phase'] == 'CLAIMED'
             world.renders.append(claim.operation_id)
             old = _object(world.io.evidence(parse_manifest(claim.expected_manifest).evidence_sha256), 131072)
@@ -552,6 +564,120 @@ async def test_new_mutation_after_target_fs_cas_uses_exact_target_negative_bindi
     assert following.operation_id != previous.operation_id
     assert world.io.read_result(previous.operation_id) == previous_saved
     assert world.renders == [previous.operation_id, following.operation_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('late_at', ['none', 'result', 'prepare'])
+async def test_requalification_verifies_renderer_chain_before_claim(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch, late_at: str,
+) -> None:
+    original_render = api._render
+    world = World(api, monkeypatch)
+    world.live['system_settings'] = copy.deepcopy(world.settings)
+    world.live['catalog_version'] += 1
+    world.live['catalog_document']['models']['deepseek']['deployments'][0]['max_output_tokens'] -= 1
+    model_render = api._render
+    monkeypatch.setattr(api, '_render', original_render)
+    now = datetime.now(UTC)
+    clock = SimpleNamespace(now=lambda _tz: now)
+    monkeypatch.setattr(api, 'datetime', clock)
+    monkeypatch.setattr(issuance, 'datetime', clock)
+    ledger = IssuanceLedger(world.io, max_lifetime_seconds=21600)
+    normal = world.ancestry.normal
+    original_chain = normal.chain
+    publication = api._publication
+    write, save = world.io.write_issuance, world.io.save_result
+    chain_head: list[bool] = []
+
+    def slow_chain(request: dict[str, Any], original: ModuleType) -> object:
+        nonlocal now
+        assert world.ex_held and world.pg.live is not None and not world.pg.cleanup_quiet_confirmed
+        chain_head.append(world.io.issuance() is not None)
+        now += timedelta(seconds=4)
+        return original_chain(request, original)
+
+    def timed_write(raw: bytes) -> None:
+        nonlocal now
+        write(raw)
+        if _object(raw, 65536)['phase'] == 'CLAIMED':
+            now += timedelta(seconds=21)
+
+    def timed_save(operation_id: str, raw: bytes) -> None:
+        nonlocal now
+        save(operation_id, raw)
+        now += timedelta(seconds=10 if late_at == 'result' else 8)
+
+    def timed_publication(*args: Any, **kwargs: Any) -> object:
+        nonlocal now
+        plan = publication(*args, **kwargs)
+        if late_at == 'prepare':
+            now += timedelta(seconds=2)
+        return plan
+
+    def render_records(original: ModuleType, namespace: dict[str, Any], request: dict[str, Any],
+                       observation: dict[str, Any], source: dict[str, Any],
+                       artifacts: dict[str, str]) -> object:
+        _, claim = ledger._head()
+        assert original is world.ancestry.original
+        proofs = namespace['_issuance_proofs']
+        verified = copy.deepcopy(world.ancestry.proofs)
+        returned = proofs(request, source, artifacts)
+        assert returned == verified
+        returned['native']['verified'] = False
+        assert proofs(request, source, artifacts) == world.ancestry.proofs == verified
+        changed: tuple[tuple[dict[str, Any], dict[str, Any], dict[str, str]], ...] = (
+            ({**request, 'issuer': 'other'}, source, artifacts),
+            ({**request, 'valid_until': claim.issued_at.isoformat()}, source, artifacts),
+            ({**request, 'coverage': {}}, source, artifacts),
+            ({**request, 'artifacts': {}}, source, artifacts),
+            (request, {'revision': 'different'}, artifacts),
+            (request, source, {}),
+        )
+        for args in changed:
+            with pytest.raises(QualificationUnavailable, match='requalification_native_changed'):
+                proofs(*args)
+        assert request['valid_until'] == claim.valid_until.isoformat()
+        assert observation['observed_at'] == claim.issued_at.isoformat()
+        records = model_render(world.ancestry, world.base, claim, world.pg.live, '')['records']
+        evidence = records['evidence']
+        catalog_sha = observation['sections']['catalog']['metadata']['catalog_after_sha256']
+        evidence['billing_contracts'] = [{**row, 'catalog_sha256': catalog_sha}
+                                         for row in evidence['billing_contracts']]
+        return records
+
+    monkeypatch.setattr(normal, 'chain', slow_chain)
+    monkeypatch.setattr(world.io, 'write_issuance', timed_write)
+    monkeypatch.setattr(world.io, 'save_result', timed_save)
+    monkeypatch.setattr(api, '_render_first_records', render_records)
+    monkeypatch.setattr(api, '_publication', timed_publication)
+    stale = late_at != 'none'
+    assert await world.run() == ('ABORTED_STALE_NO_REISSUE' if stale else 'COMMITTED')
+    head, claim = ledger._head()
+    assert chain_head == [False] and world.renders == [claim.operation_id]
+    assert head['result_sha256'] == sha256(world.io.results[claim.operation_id])
+    assert head['phase'] == ('ABORTED' if stale else 'COMPLETED')
+    if stale:
+        assert head['reason'] == 'result_stale' and world.io.current() == claim.expected_manifest
+        assert 'pg-commit' not in world.events
+
+
+@pytest.mark.asyncio
+async def test_renderer_preflight_failure_is_sanitized_before_issuance(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = World(api, monkeypatch)
+
+    def fail_chain(*_args: object) -> None:
+        raise ValueError('private renderer detail')
+
+    monkeypatch.setattr(world.ancestry.normal, 'chain', fail_chain)
+    before = world.io.issuance()
+    results = world.io.results.copy()
+    with pytest.raises(QualificationUnavailable, match='requalification_render_preflight_failed') as error:
+        await world.run()
+    assert error.value.__cause__ is None and error.value.__suppress_context__
+    assert world.io.issuance() == before and world.io.results == results
+    assert not world.renders and 'pg-commit' not in world.events
 
 
 @pytest.mark.asyncio

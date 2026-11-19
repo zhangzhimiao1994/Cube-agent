@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -277,8 +278,29 @@ def _derive(store: RootFileStore, expected: bytes, live: Mapping[str, object]) -
          'current_policy_sha256': parse_manifest(expected).policy_sha256}, old)
 
 
+@dataclass(frozen=True, slots=True)
+class _RenderProofs:
+    request: bytes
+    source: bytes
+    coverage: bytes
+    proofs: bytes
+
+
+def _proof_request(request: Mapping[str, Any]) -> bytes:
+    return _canonical({key: value for key, value in request.items() if key not in {'valid_until', 'coverage'}})
+
+
+def _prepare_render_proofs(ancestry: VerifiedAncestry) -> _RenderProofs:
+    # The pinned chain checks historical ancestry. The renderer checks the new expiry.
+    request = dict(ancestry.request)
+    source, _review, proofs = ancestry.normal.chain(request, ancestry.original)
+    _need(source == ancestry.source and proofs == ancestry.proofs, 'requalification_native_changed')
+    return _RenderProofs(_proof_request(request), _canonical(source),
+                         _canonical(ancestry.normal.mapping(proofs)), _canonical(proofs))
+
+
 def _render(ancestry: VerifiedAncestry, policy: InstallationPolicy, claim: Claim,
-            live: Mapping[str, object], package_sha: str) -> dict[str, object]:
+            live: Mapping[str, object], package_sha: str, *, prepared: _RenderProofs) -> dict[str, object]:
     from agent_hub.config.schema import PlatformConfig
     platform = PlatformConfig.model_validate(live['catalog_document'])
     definition = platform.models['deepseek'].deployments[0]
@@ -293,16 +315,16 @@ def _render(ancestry: VerifiedAncestry, policy: InstallationPolicy, claim: Claim
             'deployment_after_sha256': sha256(_canonical(definition.model_dump(mode='json')))}}},
     }
     normal, original = ancestry.normal, ancestry.original
-    request = dict(ancestry.request, valid_until=claim.valid_until.isoformat(),
-                   coverage=normal.mapping(ancestry.proofs))
+    expiry = claim.valid_until.isoformat()
+    request = dict(ancestry.request, valid_until=expiry, coverage=json.loads(prepared.coverage))
     artifacts = request['artifacts']
 
     def proofs(req: dict[str, Any], source: dict[str, Any], paths: dict[str, str]) -> dict[str, Any]:
-        checked, _review, actual = normal.chain({k: v for k, v in req.items() if k != 'coverage'}, original)
-        _need(checked == source == ancestry.source and actual == ancestry.proofs
-              and paths == artifacts and req['coverage'] == normal.mapping(actual),
+        _need(_proof_request(req) == prepared.request and req.get('valid_until') == expiry
+              and _canonical(source) == prepared.source and paths == artifacts == req.get('artifacts')
+              and _canonical(req.get('coverage')) == prepared.coverage,
               'requalification_native_changed')
-        return cast(dict[str, Any], actual)
+        return cast(dict[str, Any], json.loads(prepared.proofs))
 
     namespace = dict(vars(original), _issuance_proofs=proofs,
                      read_pin=lambda spec: normal.value(spec, artifacts, original))
@@ -400,12 +422,16 @@ async def _transition(io: RootPublicationIO, store: RootFileStore, pg: RootPostg
         _need(type(stored) is dict and set(stored) == _CONTEXT_FIELDS and stored == context,
               'requalification_saved_context_changed')
     else:
+        try:
+            prepared = _prepare_render_proofs(ancestry)
+        except Exception:  # noqa: BLE001 - Keep private renderer diagnostics out of the service response.
+            raise QualificationUnavailable('requalification_render_preflight_failed') from None
         now = datetime.now(UTC)
         claim = ledger.begin(expected_manifest=expected, policy_sha256=plan.policy_sha256,
                              epoch=plan.epoch, issued_at=now,
                              valid_until=now + timedelta(seconds=policy.max_lifetime_seconds))
         try:
-            result = _render(ancestry, policy, claim, pg.live, package_sha)
+            result = _render(ancestry, policy, claim, pg.live, package_sha, prepared=prepared)
             result['requalification_context'] = context
             digest = ledger.save_result(claim, result, record_saved_phase=False)
         except Exception:  # noqa: BLE001 - Never leak renderer/private proof diagnostics.
