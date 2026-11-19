@@ -40,13 +40,15 @@ def api() -> ModuleType:
         pytest.fail("actual requalification service entry missing")
 
 
-def test_cold_precheck_import_defers_requalification_planner() -> None:
+def test_cold_precheck_import_defers_dependencies_for_new_qualification() -> None:
     subprocess.run(
         [sys.executable, "-c", """
 import sys
-from agent_hub.qualification import requalify_service
+from agent_hub.qualification import bootstrap, requalify_service, service
 assert callable(requalify_service.requalify)
+assert callable(bootstrap.install_qualification) and callable(service.maintain)
 assert "agent_hub.qualification.requalification" not in sys.modules
+assert "agent_hub.runtime.review_assembly" not in sys.modules
 """],
         check=True,
         timeout=45,

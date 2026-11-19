@@ -25,6 +25,7 @@ from agent_hub.qualification.lifecycle import QualificationUnavailable, _canonic
 from agent_hub.qualification.provenance import VerifiedAncestry
 from agent_hub.qualification.requalification import plan_requalification
 from agent_hub.qualification.store import InstallationPolicy, parse_policy, policy_document
+from agent_hub.runtime import review_assembly
 from agent_hub.runtime.review_assembly import catalog_fingerprint
 
 from .test_requalification import NEW_REF, fixture
@@ -124,7 +125,7 @@ async def test_next_native_collector_consumes_derived_catalog_not_genesis_pin(
     monkeypatch.setattr(collector, "os", SimpleNamespace(stat=link_stat, readlink=readlink))
     monkeypatch.setattr(collector, "inventory", inventory)
     monkeypatch.setattr(collector.PGIdentityFrame, "assert_live", assert_live)
-    monkeypatch.setattr(collector, "runtime_source_fingerprint", lambda: policy.identity.runtime)
+    monkeypatch.setattr(review_assembly, "runtime_source_fingerprint", lambda: policy.identity.runtime)
     monkeypatch.setattr(configuration, "full_configuration_snapshot", lambda: object())
     monkeypatch.setattr(configuration, "project_stable", lambda value: dict(policy.configuration_files))
     frame = collector.PGIdentityFrame(cast(AsyncSession, Session()), plan.epoch,

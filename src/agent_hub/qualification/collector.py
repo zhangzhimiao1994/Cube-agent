@@ -19,13 +19,6 @@ from typing import Protocol, cast
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from agent_hub.capabilities.review_contracts import ApprovalReviewConfig
-from agent_hub.capabilities.review_repository import review_config_sha256
-from agent_hub.config.schema import PlatformConfig
-from agent_hub.db.models import AdminResourceRow, ConfigRevisionRow, SecretRow
-from agent_hub.runtime.review_assembly import catalog_fingerprint, runtime_source_fingerprint
-from agent_hub.security.secrets import SecretReference
-
 from .database import LOCK_CLASS, LOCK_OBJECT
 from .lifecycle import _canonical, _need, parse_manifest, sha256
 from .locking import RootIdentityBackend, _held
@@ -173,6 +166,17 @@ class NativeLiveCollector:
     async def collect(self, frame: object) -> dict[str, object]:
         _need(isinstance(frame, PGIdentityFrame), 'collector_root_frame_required')
         assert isinstance(frame, PGIdentityFrame)
+
+        from agent_hub.capabilities.review_contracts import ApprovalReviewConfig
+        from agent_hub.capabilities.review_repository import review_config_sha256
+        from agent_hub.config.schema import PlatformConfig
+        from agent_hub.db.models import AdminResourceRow, ConfigRevisionRow, SecretRow
+        from agent_hub.runtime.review_assembly import (
+            catalog_fingerprint,
+            runtime_source_fingerprint,
+        )
+        from agent_hub.security.secrets import SecretReference
+
         await frame.assert_live()
         policy = self.policy
         store = RootFileStore()

@@ -18,10 +18,12 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
+from agent_hub.config import schema
 from agent_hub.qualification import bootstrap as b
 from agent_hub.qualification import configuration as c
 from agent_hub.qualification.lifecycle import QualificationUnavailable, _canonical, sha256
 from agent_hub.qualification.store import CONTROL_DIRECTORY, EVIDENCE_DIRECTORY
+from agent_hub.runtime import review_assembly
 
 from .archive_fixture import ARCHIVE
 from .test_online_issuer import Archive
@@ -143,10 +145,10 @@ def harness(
     monkeypatch.setattr(b,'RootFileStore',Store);monkeypatch.setattr(b,'_Writer',Writer);monkeypatch.setattr(b,'_optional',optional)
     monkeypatch.setattr(c,'full_configuration_snapshot',snapshot)
     monkeypatch.setattr(b,'_require_current_release',lambda policy:None)
-    monkeypatch.setattr(b,'runtime_source_fingerprint',lambda:cast(dict[str,str],value['identity'])['runtime'])
-    monkeypatch.setattr(b,'catalog_fingerprint',lambda platform:cast(dict[str,str],value['identity'])['catalog'])
+    monkeypatch.setattr(review_assembly,'runtime_source_fingerprint',lambda:cast(dict[str,str],value['identity'])['runtime'])
+    monkeypatch.setattr(review_assembly,'catalog_fingerprint',lambda platform:cast(dict[str,str],value['identity'])['catalog'])
     definition=SimpleNamespace(model='deepseek-v4-flash',api_base='https://api.deepseek.com',model_dump=lambda **kw:{'fixture':True})
-    monkeypatch.setattr(b,'PlatformConfig',SimpleNamespace(model_validate=lambda data:SimpleNamespace(models={'deepseek':SimpleNamespace(deployments=[definition])})))
+    monkeypatch.setattr(schema,'PlatformConfig',SimpleNamespace(model_validate=lambda data:SimpleNamespace(models={'deepseek':SimpleNamespace(deployments=[definition])})))
     monkeypatch.setattr(b,'inventory',lambda root: {'fixture.py':'b'*64} if str(root).endswith('site-packages') else resources)
     render=b._render_first_records
     def spy(*args: *tuple[ModuleType,dict[str,Any],dict[str,Any],dict[str,Any],dict[str,Any],dict[str,str]]) -> dict[str,object]: state['renders']+=1;return render(*args)

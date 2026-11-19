@@ -20,9 +20,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from agent_hub.config.schema import PlatformConfig
-from agent_hub.runtime.review_assembly import catalog_fingerprint, runtime_source_fingerprint
-
 from .collector import (
     dependency_roots,
     inventory,
@@ -491,6 +488,10 @@ def install_qualification(raw: bytes, *, issuer_fd: int, identity_fd: int, paren
     installed=inventory(policy.release/'.venv/lib/python3.12/site-packages/agent_hub')
     deps={root+'/'+name:digest for root in dependency_roots(policy.dependency_files) for name,digest in inventory(policy.release/root).items()}
     validate_inventories(policy,source,installed,deps,configuration)
+
+    from agent_hub.config.schema import PlatformConfig
+    from agent_hub.runtime.review_assembly import catalog_fingerprint, runtime_source_fingerprint
+
     _need(runtime_source_fingerprint()==policy.identity.runtime,'bootstrap_actual_runtime_changed')
     _require_current_release(policy)
     catalog=cast(dict[str,object],bundle['catalog_document']); settings=cast(dict[str,object],bundle['system_settings'])
