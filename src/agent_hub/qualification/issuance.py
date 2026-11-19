@@ -231,7 +231,9 @@ class IssuanceLedger:
               == claim.valid_until, "issuance_result_expiry")
         return result
 
-    def save_result(self, claim: Claim, result: dict[str, object]) -> None:
+    def save_result(
+        self, claim: Claim, result: dict[str, object], *, record_saved_phase: bool = True,
+    ) -> None:
         head, actual = self._head()
         _need(actual == claim and head["phase"] == "CLAIMED", "issuance_claim_changed")
         raw = _canonical({"version": 1, "operation_id": claim.operation_id,
@@ -245,8 +247,9 @@ class IssuanceLedger:
             except OSError:
                 raise QualificationUnavailable("issuance_result_write_failed") from None
         _need(self.io.read_result(claim.operation_id) == raw, "issuance_result_readback")
-        head.update(phase="RESULT_SAVED", result_sha256=sha256(raw))
-        self._write(head)
+        if record_saved_phase:
+            head.update(phase="RESULT_SAVED", result_sha256=sha256(raw))
+            self._write(head)
 
     def load_result(self) -> dict[str, object]:
         head, claim = self._head()

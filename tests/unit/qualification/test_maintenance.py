@@ -80,6 +80,8 @@ async def test_claim_issuer_cas_readback_all_inside_shared_frame(tmp_path: Path)
     assert issuer.calls == 1
     assert events == ['SH-enter', 'collect', 'issuer', 'SH-exit']
     assert json.loads(cast(bytes, io.head))['phase'] == 'COMPLETED'
+    saved_phases = {json.loads(path.read_bytes())["phase"] for path in tmp_path.glob("audit-*")}
+    assert saved_phases == {"CLAIMED", "PREPARED", "COMPLETED"}
 
 
 @pytest.mark.asyncio
@@ -116,31 +118,29 @@ async def test_crash_after_pointer_recovers_same_operation_without_issuer(tmp_pa
 async def test_slow_result_save_does_not_extend_publication_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, save_seconds: int,
 ) -> None:
-    from agent_hub.qualification import maintenance
-    from agent_hub.qualification.lifecycle import QualificationUnavailable
+    from agent_hub.qualification import issuance, maintenance
 
     service, io, _events, issuer = setup(tmp_path)
     saved_at = datetime.now(UTC)
-    original = io.write_issuance
+    original = io.save_result
     before = io.current_raw
 
-    def write(raw: bytes) -> None:
+    def write(operation_id: str, raw: bytes) -> None:
         nonlocal saved_at
-        original(raw)
-        if json.loads(raw)["phase"] == "RESULT_SAVED":
-            saved_at += timedelta(seconds=save_seconds)
+        original(operation_id, raw)
+        saved_at += timedelta(seconds=save_seconds)
 
     monkeypatch.setattr(maintenance, "datetime", SimpleNamespace(now=lambda _tz: saved_at))
-    monkeypatch.setattr(io, "write_issuance", write)
+    monkeypatch.setattr(issuance, "datetime", SimpleNamespace(now=lambda _tz: saved_at))
+    monkeypatch.setattr(io, "save_result", write)
     if save_seconds < 30:
         assert await service.run() == "COMMITTED"
         assert io.current_raw != before
     else:
-        with pytest.raises(QualificationUnavailable, match="issuance_window"):
-            await service.run()
+        assert await service.run() == "ABORTED_STALE_NO_REISSUE"
         assert io.current_raw == before and io.journal() is None
-        assert json.loads(cast(bytes, io.head))["phase"] == "RESULT_SAVED"
-        assert await service.run(recover_only=True) == "ABORTED_STALE_NO_REISSUE"
+        assert json.loads(cast(bytes, io.head))["phase"] == "ABORTED"
+        assert await service.run(recover_only=True) == "ABORTED"
         assert io.current_raw == before and io.journal() is None
     assert issuer.calls == 1
 

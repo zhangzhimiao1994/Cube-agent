@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
-from typing import Literal, Protocol, cast
+from typing import Protocol, cast
 
 from .issuance import Claim, IssuanceIO, IssuanceLedger
 from .lifecycle import (
@@ -60,9 +60,9 @@ class MaintenanceService:
             policy_sha256=self.policy_sha256, max_lifetime_seconds=self.policy.max_lifetime_seconds,
             observation_max_age_seconds=self.policy.observation_max_age_seconds)
 
-    def _prepare_unrecorded_result(
-        self, ledger: IssuanceLedger, held: IdentityFrame,
-    ) -> tuple[Claim, PublicationPlan, bytes] | Literal["ABORTED_STALE_NO_REISSUE"] | None:
+    def _publish_unrecorded_result(
+        self, ledger: IssuanceLedger, publisher: JournaledPublisher, held: IdentityFrame,
+    ) -> str | None:
         pending = ledger.preview_unrecorded_result()
         if pending is None:
             return None
@@ -78,7 +78,7 @@ class MaintenanceService:
                 and now < claim.valid_until):
             plan = self._plan(claim, old_evidence, pending.result, now)
             if ledger.prepare_publish(plan, unrecorded=(claim, pending.digest, max_age)):
-                return claim, plan, old_evidence
+                return self._finish(ledger, publisher, claim, plan, old_evidence)
         # A later wall-clock rollback cannot authorize a result already refused.
         ledger.abort_unrecorded_result(claim, pending.digest)
         return "ABORTED_STALE_NO_REISSUE"
@@ -104,11 +104,9 @@ class MaintenanceService:
             publisher.recover()
             # The immutable result already exists. Validate it against the
             # reconciled state, then persist its digest and plan in one head.
-            prepared = self._prepare_unrecorded_result(ledger, held)
-            if prepared == "ABORTED_STALE_NO_REISSUE":
-                return prepared
-            if prepared is not None:
-                return self._finish(ledger, publisher, *prepared)
+            outcome = self._publish_unrecorded_result(ledger, publisher, held)
+            if outcome is not None:
+                return outcome
             state = ledger.recover()
             if state == "HELD_UNKNOWN":
                 return state
@@ -145,10 +143,12 @@ class MaintenanceService:
                 # CLAIMED is durable before the sole actual issuer invocation.
                 try:
                     result = self.issuer.issue(claim, observation)
-                    ledger.save_result(claim, result)
+                    ledger.save_result(claim, result, record_saved_phase=False)
                 except Exception:  # noqa: BLE001 - no exception message/source/secret exits.
                     ledger.recover()  # no result -> durable HELD_UNKNOWN, never another issue.
                     raise QualificationUnavailable("maintenance_unknown") from None
-                plan = self._plan(claim, old_evidence, result, datetime.now(UTC))
+                outcome = self._publish_unrecorded_result(ledger, publisher, held)
+                _need(outcome is not None, "maintenance_unrecorded_result_changed")
+                return cast(str, outcome)
             ledger.prepare_publish(plan)
             return self._finish(ledger, publisher, claim, plan, old_evidence)
