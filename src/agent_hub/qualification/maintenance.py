@@ -62,8 +62,12 @@ class MaintenanceService:
 
     def _publish_unrecorded_result(
         self, ledger: IssuanceLedger, publisher: JournaledPublisher, held: IdentityFrame,
+        *, saved: tuple[Claim, str] | None = None,
     ) -> str | None:
         pending = ledger.preview_unrecorded_result()
+        if saved is not None:
+            _need(pending is not None and (pending.claim, pending.digest) == saved,
+                  "maintenance_unrecorded_result_changed")
         if pending is None:
             return None
         claim = pending.claim
@@ -143,11 +147,11 @@ class MaintenanceService:
                 # CLAIMED is durable before the sole actual issuer invocation.
                 try:
                     result = self.issuer.issue(claim, observation)
-                    ledger.save_result(claim, result, record_saved_phase=False)
+                    digest = ledger.save_result(claim, result, record_saved_phase=False)
                 except Exception:  # noqa: BLE001 - no exception message/source/secret exits.
                     ledger.recover()  # no result -> durable HELD_UNKNOWN, never another issue.
                     raise QualificationUnavailable("maintenance_unknown") from None
-                outcome = self._publish_unrecorded_result(ledger, publisher, held)
+                outcome = self._publish_unrecorded_result(ledger, publisher, held, saved=(claim, digest))
                 _need(outcome is not None, "maintenance_unrecorded_result_changed")
                 return cast(str, outcome)
             ledger.prepare_publish(plan)

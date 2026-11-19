@@ -233,7 +233,7 @@ class IssuanceLedger:
 
     def save_result(
         self, claim: Claim, result: dict[str, object], *, record_saved_phase: bool = True,
-    ) -> None:
+    ) -> str:
         head, actual = self._head()
         _need(actual == claim and head["phase"] == "CLAIMED", "issuance_claim_changed")
         raw = _canonical({"version": 1, "operation_id": claim.operation_id,
@@ -247,9 +247,11 @@ class IssuanceLedger:
             except OSError:
                 raise QualificationUnavailable("issuance_result_write_failed") from None
         _need(self.io.read_result(claim.operation_id) == raw, "issuance_result_readback")
+        digest = sha256(raw)
         if record_saved_phase:
-            head.update(phase="RESULT_SAVED", result_sha256=sha256(raw))
+            head.update(phase="RESULT_SAVED", result_sha256=digest)
             self._write(head)
+        return digest
 
     def load_result(self) -> dict[str, object]:
         head, claim = self._head()

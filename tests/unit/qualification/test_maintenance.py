@@ -85,6 +85,36 @@ async def test_claim_issuer_cas_readback_all_inside_shared_frame(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_fresh_publication_preserves_the_exact_result_read_back_at_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_hub.qualification.lifecycle import QualificationUnavailable
+
+    service, io, _events, issuer = setup(tmp_path)
+    before = io.current()
+    original_read = io.read_result
+    saved_reads = 0
+
+    def read(operation_id: str) -> bytes | None:
+        nonlocal saved_reads
+        raw = original_read(operation_id)
+        if raw is None:
+            return None
+        saved_reads += 1
+        if saved_reads == 1:
+            return raw
+        altered = json.loads(raw)
+        altered["result"]["diagnostic"] = "same evidence in a different envelope"
+        return wire(altered)
+
+    monkeypatch.setattr(io, "read_result", read)
+    with pytest.raises(QualificationUnavailable, match="maintenance_unrecorded_result_changed"):
+        await service.run()
+    assert io.current() == before and io.journal() is None and issuer.calls == 1
+    assert json.loads(cast(bytes, io.head))["phase"] == "CLAIMED"
+
+
+@pytest.mark.asyncio
 async def test_issuer_exception_is_unknown_and_never_reissued(tmp_path: Path) -> None:
     from agent_hub.qualification.lifecycle import QualificationUnavailable
     service, io, _events, issuer = setup(tmp_path)
