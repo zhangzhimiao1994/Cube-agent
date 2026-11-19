@@ -478,7 +478,7 @@ async def test_new_mutation_after_target_fs_cas_uses_exact_target_negative_bindi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("result_age", [24, 31])
+@pytest.mark.parametrize("result_age", [24, 31, 21600, -1])
 async def test_fresh_requalification_publishes_directly_and_expired_result_stays_negative(
     api: ModuleType, monkeypatch: pytest.MonkeyPatch, result_age: int,
 ) -> None:
@@ -507,11 +507,15 @@ async def test_fresh_requalification_publishes_directly_and_expired_result_stays
     outcome = await world.run()
     phases = [_object(raw, 65536)["phase"] for raw in world.io.issuance_audit]
     assert len(world.renders) == 1
-    if result_age <= 30:
+    if 0 <= result_age <= 30:
         assert outcome == "COMMITTED" and phases == ["CLAIMED", "PREPARED", "COMPLETED"]
         assert world.io.current() != expected and "pg-commit" in world.events
     else:
         assert outcome == "ABORTED_STALE_NO_REISSUE" and phases == ["CLAIMED", "ABORTED"]
+        ledger = IssuanceLedger(world.io, max_lifetime_seconds=21600)
+        head, claim = ledger._head()
+        assert head["result_sha256"] == sha256(world.io.results[claim.operation_id])
+        assert _object(world.io.issuance_audit[-1], 65536) == head
         assert world.io.current() == expected and "pg-commit" not in world.events
         assert world.control["state"] == "REQUALIFICATION_REQUIRED"
         assert _object(world.identity, 16384)["state"] == "REQUALIFICATION_REQUIRED"

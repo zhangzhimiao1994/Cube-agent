@@ -325,11 +325,13 @@ def _publication(expected: bytes, claim: Claim, plan: RequalificationPlan,
     _need(sha256(old_evidence) == current.evidence_sha256 and claim.expected_manifest == expected,
           'requalification_old_evidence_binding')
     now = datetime.now(UTC)
-    _need(claim.issued_at <= now < claim.valid_until and claim.valid_until > current.valid_until
-          and claim.policy_sha256 == plan.policy_sha256 and claim.epoch == plan.epoch,
-          'requalification_claim_binding')
-    _need(published or 0 <= (now - claim.issued_at).total_seconds() <=
-          parse_policy(plan.policy_raw).observation_max_age_seconds, 'requalification_observation_stale')
+    _need(claim.valid_until > current.valid_until and claim.policy_sha256 == plan.policy_sha256
+          and claim.epoch == plan.epoch, 'requalification_claim_binding')
+    if published:
+        _need(claim.issued_at <= now < claim.valid_until, 'requalification_claim_binding')
+    else:
+        _need(now < claim.valid_until and 0 <= (now - claim.issued_at).total_seconds() <=
+              parse_policy(plan.policy_raw).observation_max_age_seconds, 'requalification_observation_stale')
     following = _canonical({'version': 1, 'generation': current.generation + 1,
         'previous_sha256': sha256(expected), 'policy_sha256': plan.policy_sha256, 'state': 'ACTIVE',
         'evidence_sha256': sha256(evidence), 'issued_at': claim.issued_at.isoformat(),
