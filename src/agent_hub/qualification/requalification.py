@@ -89,7 +89,9 @@ def _catalog_envelope(base: PlatformConfig, live: PlatformConfig) -> set[str]:
                   and new.max_output_tokens <= old.max_output_tokens), "requal_provider_capacity")
             for previous, actual in ((old.input_per_million_usd, new.input_per_million_usd),
                                      (old.output_per_million_usd, new.output_per_million_usd)):
-                _need(previous is not None and actual is not None and actual >= previous,
+                # Preserve an existing unpriced deployment without allowing changes
+                # to its pricing availability or relaxing runtime billing admission.
+                _need(previous == actual or (previous is not None and actual is not None and actual >= previous),
                       "requal_provider_billing_rate")
             refs.add(new.secret_ref)
     return refs
@@ -146,7 +148,9 @@ def _billing(base: InstallationPolicy, current: InstallationPolicy, raw: bytes,
         _reference(row["evidence_reference"])
         rows.append(dict(row))
     rows.sort(key=lambda row: (str(row["tenant_id"]), str(row["deployment_id"])))
-    _need({str(row["deployment_id"]) for row in rows} == allowed and len(rows) == len(allowed)
+    # The catalog may contain deployments outside the verified billing subset.
+    # Current and genesis pins preserve the exact authorized rows across a catalog edit.
+    _need(len({str(row["deployment_id"]) for row in rows}) == len(rows)
           and sha256(_canonical(rows)) == current.identity.provider_contracts, "requal_old_billing")
     genesis_rows = [{**row, "catalog_sha256": base.identity.catalog} for row in rows]
     _need(sha256(_canonical(genesis_rows)) == base.identity.provider_contracts,

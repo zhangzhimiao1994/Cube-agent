@@ -33,7 +33,9 @@ def api() -> ModuleType:
         pytest.fail("actual requalification core missing")
 
 
-def fixture() -> tuple[InstallationPolicy, dict[str, Any], dict[str, Any], bytes, dict[str, Any]]:
+def fixture(*, unpriced_deployment: bool = False) -> tuple[
+    InstallationPolicy, dict[str, Any], dict[str, Any], bytes, dict[str, Any]
+]:
     catalog = PlatformConfig.model_validate({
         "models": {"deepseek": {"deployments": [{
             "provider": "deepseek", "model": "deepseek-v4-flash", "api_base": "https://api.deepseek.com",
@@ -42,6 +44,10 @@ def fixture() -> tuple[InstallationPolicy, dict[str, Any], dict[str, Any], bytes
             "input_per_million_usd": "0.3", "output_per_million_usd": "1.2",
         }]}}, "agents": [{"id": "main", "role": "main", "prompt": "initial", "model": "deepseek"}],
     }).model_dump(mode="json", by_alias=True)
+    if unpriced_deployment:
+        unpriced = copy.deepcopy(catalog["models"]["deepseek"])
+        unpriced["deployments"][0].update(input_per_million_usd=None, output_per_million_usd=None)
+        catalog["models"]["unpriced"] = unpriced
     settings = SystemSettingsRequest.model_validate({"approval_review": {
         "engine": "rules_then_model", "reviewer_logical_model": "deepseek", "max_cost_usd_per_run": "1.00",
     }}).model_dump(mode="json")
@@ -103,6 +109,25 @@ def test_same_provider_secret_rotation_and_nonsecurity_settings_are_recoverable(
     assert derived.billing_contracts[0]["evidence_reference"] in old.decode()
     assert derived.billing_contracts[0]["catalog_sha256"] == policy.identity.catalog
     assert "valid_until" not in policy_document(policy)
+
+
+def test_settings_only_change_preserves_unpriced_deployment_without_granting_pricing() -> None:
+    q = api()
+    data = fixture(unpriced_deployment=True)
+    base, _, _, _, live = data
+    live["system_settings"]["log_level"] = "error"
+
+    derived = plan(q, data)
+    assert derived.identity.settings != base.identity.settings
+    assert derived.identity.catalog == base.identity.catalog
+    assert derived.identity.provider_contracts == base.identity.provider_contracts
+    assert [row["deployment_id"] for row in derived.billing_contracts] == ["deepseek_1"]
+
+    live["catalog_version"] = 2
+    deployment = live["catalog_document"]["models"]["unpriced"]["deployments"][0]
+    deployment.update(input_per_million_usd="0.3", output_per_million_usd="1.2")
+    with pytest.raises(ValueError, match="requal_provider_billing_rate"):
+        plan(q, data)
 
 
 @pytest.mark.parametrize("change", ["provider", "context", "price", "review_budget", "unknown_settings"])
@@ -182,6 +207,22 @@ def test_forged_current_billing_hash_cannot_replace_genesis_independent_evidence
     live["current_effective_policy"] = forged
     live["current_policy_sha256"] = sha256(_canonical(policy_document(forged)))
     live["control"]["policy_sha256"] = live["current_policy_sha256"]
+    with pytest.raises(ValueError, match="requal_billing_independent_envelope"):
+        q.plan_requalification(base, catalog, settings, live, _canonical(old))
+
+
+def test_catalog_member_without_genesis_contract_cannot_acquire_billing_authority() -> None:
+    q = api()
+    base, catalog, settings, evidence, live = fixture(unpriced_deployment=True)
+    old = json.loads(evidence)
+    previous = old["billing_contracts"][0]
+    old["billing_contracts"].append({**previous, "deployment_id": "unpriced_1"})
+    forged = replace(base, identity=replace(base.identity,
+                     provider_contracts=sha256(_canonical(old["billing_contracts"]))))
+    live["current_effective_policy"] = forged
+    live["current_policy_sha256"] = sha256(_canonical(policy_document(forged)))
+    live["control"]["policy_sha256"] = live["current_policy_sha256"]
+
     with pytest.raises(ValueError, match="requal_billing_independent_envelope"):
         q.plan_requalification(base, catalog, settings, live, _canonical(old))
 
