@@ -628,20 +628,28 @@ async def requalify_held(io: RootPublicationIO, *, database: str, application_ro
             on_cleanup_unknown=io.mark_cleanup_unknown)
         control = await _control_read(pg)
         if control.get('state') == 'ACTIVE':
+            renewal: Claim | None = None
             if io.issuance() is not None:
                 ledger = IssuanceLedger(io, max_lifetime_seconds=base.max_lifetime_seconds)
-                head, _ = ledger._head()
+                head, claim = ledger._head()
                 if head['phase'] == 'PREPARED':
-                    pending = _pending_from_ledger(io, store)
-                    _need(control == pending.expected_active_control,
-                          'requalification_recovery_active_control')
-                    return await _finish_pending(io, store, pg, predecessor=None)
+                    previous = parse_manifest(claim.expected_manifest)
+                    # A same-policy renewal is settled by maintenance. A saved
+                    # requalification context still requires the PG finalizer.
+                    if (claim.policy_sha256 != previous.policy_sha256
+                            or 'requalification_context' in ledger.load_result()):
+                        pending = _pending_from_ledger(io, store)
+                        _need(control == pending.expected_active_control,
+                              'requalification_recovery_active_control')
+                        return await _finish_pending(io, store, pg, predecessor=None)
+                    renewal = claim
             policy, digest = store.effective_installation()
             _need(control.get('policy_sha256') == digest == identity.policy_sha256
                   and control.get('epoch') == identity.epoch and identity.state == 'ACTIVE'
                   and control.get('tenant_id') == str(policy.tenant_id)
                   and control.get('protected_secret_ids') == sorted(
-                      ref.removeprefix('secret://') for ref in policy.secret_fingerprints),
+                      ref.removeprefix('secret://') for ref in policy.secret_fingerprints)
+                  and (renewal is None or renewal.policy_sha256 == digest and renewal.epoch == identity.epoch),
                   'requalification_active_identity_changed')
             return 'NOT_REQUIRED'
         if control.get('state') != 'REQUALIFICATION_REQUIRED' or identity.state == 'HELD_UNKNOWN':

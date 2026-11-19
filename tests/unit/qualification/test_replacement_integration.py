@@ -32,8 +32,8 @@ def test_bootstrap_recovery_census_merges_both_namespace_owned_temps(monkeypatch
         def __init__(self, namespace: str, require: Any, census: Any) -> None:
             self.namespace, self.require_held, self.validate_inventory = namespace, require, census
 
-        def list_records(self) -> tuple[str, ...]:
-            return tuple(records)
+        def read_records(self) -> tuple[tuple[str, bytes], ...]:
+            return tuple(records.items())
 
         def read_record(self, name: str) -> bytes | None:
             return records.get(name)
@@ -46,6 +46,9 @@ def test_bootstrap_recovery_census_merges_both_namespace_owned_temps(monkeypatch
 
         def read_temporary(self, name: str) -> bytes | None:
             return temps[self.namespace].get(name)
+
+        def has_temporary(self, leaves: tuple[str, ...]) -> bool:
+            return any(name in temps[self.namespace] for name in leaves)
 
         def create_temporary(self, name: str, raw: bytes) -> None:
             temps[self.namespace][name] = raw
@@ -89,17 +92,18 @@ def test_publication_census_lists_each_namespace_once(
     enumerated: list[str] = []
     snapshots: list[tuple[object, ...]] = []
 
-    def list_records(adapter: RootReplacementIO) -> tuple[str, ...]:
+    def read_records(adapter: RootReplacementIO) -> tuple[tuple[str, bytes], ...]:
         enumerated.append(adapter.namespace)
-        return tuple(sorted(records))
+        return tuple(sorted(records.items()))
 
     monkeypatch.setattr(publication, 'harden_root_process', lambda: None)
     monkeypatch.setattr(replacement_io, 'harden_root_process', lambda: None)
-    monkeypatch.setattr(RootReplacementIO, 'list_records', list_records)
-    monkeypatch.setattr(RootReplacementIO, 'read_record', lambda self, name: records.get(name))
+    monkeypatch.setattr(RootReplacementIO, 'read_records', read_records)
     monkeypatch.setattr(
         RootReplacementIO, 'read_temporary', lambda self, name: temporaries.get((self.namespace, name))
     )
+    monkeypatch.setattr(RootReplacementIO, 'has_temporary',
+                        lambda self, leaves: any((self.namespace, name) in temporaries for name in leaves))
     io = publication.RootPublicationIO()
     monkeypatch.setattr(io, '_require_issuer', lambda: None)
     monkeypatch.setattr(io, '_configuration_snapshot', lambda: snapshots.append(io._replacement_owned))
@@ -152,8 +156,9 @@ def test_audit_postcheck_is_the_adjacent_head_replacement_comparison_baseline(
         live = ConfigurationSnapshot({}, {sibling: ConfigurationNode("regular", 0o640, 0, 10001, "b" * 64)}, {})
     disk = RootReplacementIO("control", lambda: None, lambda _owned: live)
     monkeypatch.setattr(replacement_io, "harden_root_process", lambda: None)
-    monkeypatch.setattr(disk, "list_records", lambda: tuple(records))
+    monkeypatch.setattr(disk, "read_records", lambda: tuple(records.items()))
     monkeypatch.setattr(disk, "read_record", records.get)
+    monkeypatch.setattr(disk, "has_temporary", lambda _leaves: False)
     monkeypatch.setattr(disk, "create_record", records.__setitem__)
     monkeypatch.setattr(disk, "read_temporary", lambda _name: None)
     monkeypatch.setattr(disk, "read_target", lambda _name: None)
@@ -184,7 +189,7 @@ def adapter(monkeypatch: pytest.MonkeyPatch) -> tuple[RootReplacementIO, Replace
     io = RootReplacementIO('evidence', lambda: None, lambda owned: None)
     events: list[tuple[str, str]] = []
     monkeypatch.setattr(io, 'require_held', lambda: None)
-    monkeypatch.setattr(io, 'list_records', lambda: (intent.name,))
+    monkeypatch.setattr(io, 'read_records', lambda: ((intent.name, intent.raw),))
     monkeypatch.setattr(io, 'read_record', lambda name: intent.raw if name == intent.name else None)
     monkeypatch.setattr(io, 'read_target', lambda name: intent.new)
     monkeypatch.setattr(io, 'read_temporary', lambda name: None)
@@ -263,3 +268,97 @@ def test_optional_record_read_pins_one_directory_and_fails_closed(
     else:
         assert io.read_record(name) == (None if case == "missing" else payload)
     assert entries == [19]
+
+
+@pytest.mark.parametrize(
+    ("drift", "reason"),
+    [
+        ("none", None),
+        ("configuration_bytes", "publication_full_configuration_changed"),
+        ("configuration_metadata", "configuration_metadata"),
+        ("unit_bytes", "publication_full_configuration_changed"),
+        ("control_temporary", "configuration_control_inventory"),
+        ("evidence_temporary", "publication_full_configuration_changed"),
+        ("completion", "configuration_replacement_completion"),
+    ],
+)
+def test_idle_replacement_recovery_rechecks_live_state_between_pg_probes(
+    monkeypatch: pytest.MonkeyPatch, drift: str, reason: str | None,
+) -> None:
+    from agent_hub.qualification import collector, configuration
+    from agent_hub.qualification.lifecycle import sha256
+
+    intent = make_intent("b" * 32, "control:issuance.json", b"old", b"new")
+    records = {intent.name: intent.raw, intent.completion_name: intent.completion_raw}
+    root = store.CONTROL_DIRECTORY
+    directory = ConfigurationNode("directory", 0o755, 0, 0, sha256(b""))
+    config = {path.as_posix(): directory for path in configuration.CONFIGURATION_ROOTS}
+    control = {root.as_posix(): directory}
+    contents = {}
+    for name, raw in records.items():
+        path = (root / name).as_posix()
+        control[path] = ConfigurationNode("regular", 0o640, 0, 10001, sha256(raw))
+        contents[path] = raw
+    leaf = (configuration.CONFIGURATION_ROOTS[0] / "ordinary.conf").as_posix()
+    config[leaf] = ConfigurationNode("regular", 0o640, 0, 10001, sha256(b"old"))
+    units = {
+        "unit:" + name: ConfigurationNode("unit", 0, 0, 0, sha256(b"unit"))
+        for name in configuration.UNIT_NAMES
+    }
+    first = ConfigurationSnapshot(dict(config), dict(control), dict(contents), dict(units), 10001)
+    if drift == "configuration_bytes":
+        config[leaf] = ConfigurationNode("regular", 0o640, 0, 10001, sha256(b"new"))
+    elif drift == "configuration_metadata":
+        config[leaf] = ConfigurationNode("regular", 0o666, 0, 10001, sha256(b"old"))
+    elif drift == "unit_bytes":
+        name = "unit:" + configuration.UNIT_NAMES[0]
+        units[name] = ConfigurationNode("unit", 0, 0, 0, sha256(b"changed"))
+    elif drift == "control_temporary":
+        path = (root / intent.temporary).as_posix()
+        contents[path] = intent.new
+        control[path] = ConfigurationNode("regular", 0o640, 0, 10001, sha256(intent.new))
+    elif drift == "evidence_temporary":
+        path = (store.EVIDENCE_DIRECTORY / intent.temporary).as_posix()
+        config[path] = ConfigurationNode("regular", 0o640, 0, 10001, sha256(intent.new))
+    elif drift == "completion":
+        path = (root / intent.completion_name).as_posix()
+        contents[path] = b"invalid completion"
+        control[path] = ConfigurationNode("regular", 0o640, 0, 10001, sha256(contents[path]))
+    second = ConfigurationSnapshot(config, control, contents, units, 10001)
+
+    events: list[str] = []
+
+    class Frame:
+        async def assert_live(self) -> None:
+            events.append("pg")
+
+    snapshots = iter((first, second))
+
+    def census() -> ConfigurationSnapshot:
+        events.append("filesystem")
+        return next(snapshots)
+
+    monkeypatch.setattr(collector, "PGIdentityFrame", Frame)
+    monkeypatch.setattr(publication, "harden_root_process", lambda: None)
+    monkeypatch.setattr(replacement_io, "harden_root_process", lambda: None)
+    monkeypatch.setattr(RootReplacementIO, "read_records", lambda _io: tuple(records.items()))
+    monkeypatch.setattr(RootReplacementIO, "read_temporary", lambda _io, _name: None)
+    monkeypatch.setattr(RootReplacementIO, "has_temporary", lambda _io, _leaves: False)
+    monkeypatch.setattr(configuration, "full_configuration_snapshot", census)
+    io = publication.RootPublicationIO()
+    monkeypatch.setattr(io, "_require_issuer", lambda: events.append("issuer"))
+    policy = SimpleNamespace(configuration_files=configuration.project_stable(first))
+    monkeypatch.setattr(io._store, "installation", lambda: (policy, "a" * 64))
+
+    # Both awaitable probes complete synchronously in this model.
+    recovery = io.recover_replacements(Frame())
+    if reason is None:
+        with pytest.raises(StopIteration):
+            recovery.send(None)
+        expected = ["issuer", "pg", "filesystem", "filesystem", "pg"]
+    else:
+        with pytest.raises(QualificationUnavailable, match=reason):
+            recovery.send(None)
+        expected = ["issuer", "pg", "filesystem", "filesystem"]
+    assert events[0] == "issuer"
+    assert [events[0], *(event for event in events if event != "issuer")] == expected

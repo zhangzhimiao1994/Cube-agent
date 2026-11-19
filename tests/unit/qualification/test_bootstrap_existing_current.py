@@ -83,8 +83,9 @@ def test_committed_installation_never_regresses_with_real_writer_and_core(
             self.namespace, self.require_held, self.validate_inventory = namespace, require, census
             self.target = ns(CONTROL_DIRECTORY if namespace == 'control' else EVIDENCE_DIRECTORY).disk
 
-        def list_records(self) -> tuple[str, ...]:
-            return tuple(sorted(path.name for path in control.glob('replacement-*.json')))
+        def read_records(self) -> tuple[tuple[str, bytes], ...]:
+            return tuple((path.name, path.read_bytes())
+                         for path in sorted(control.glob('replacement-*.json')))
 
         def read_record(self, name: str) -> bytes | None:
             path = control / name
@@ -102,6 +103,9 @@ def test_committed_installation_never_regresses_with_real_writer_and_core(
             return path.read_bytes() if path.exists() else None
 
         read_temporary = read_target
+
+        def has_temporary(self, leaves: tuple[str, ...]) -> bool:
+            return any(self.read_temporary(name) is not None for name in leaves)
 
         def create_temporary(self, name: str, raw: bytes) -> None:
             with (self.target / name).open('xb') as target:

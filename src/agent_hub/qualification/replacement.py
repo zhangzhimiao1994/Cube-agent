@@ -201,7 +201,7 @@ class ReplacementIO(Protocol):
     namespace: str
 
     def require_held(self) -> None: ...
-    def list_records(self) -> tuple[str, ...]: ...
+    def read_records(self) -> tuple[tuple[str, bytes], ...]: ...
     def validate_inventory(self, owned: tuple[ReplacementIntent, ...]) -> object:
         """Run original full census, projecting only exact owned pending temps.
 
@@ -214,6 +214,7 @@ class ReplacementIO(Protocol):
     def create_record(self, name: str, raw: bytes) -> None: ...
     def read_target(self, leaf: str) -> bytes | None: ...
     def read_temporary(self, leaf: str) -> bytes | None: ...
+    def has_temporary(self, leaves: tuple[str, ...]) -> bool: ...
     def create_temporary(self, leaf: str, raw: bytes) -> None: ...
     def commit_temporary(
         self, temporary: str, target: str, expected: bytes | None
@@ -244,35 +245,36 @@ class DurableReplacement:
 
     def list_pending(self) -> tuple[ReplacementIntent, ...]:
         self.io.require_held()
-        names = self.io.list_records()
-        _need(len(set(names)) == len(names), "replacement_record_inventory")
+        entries = self.io.read_records()
+        _need(len({name for name, _ in entries}) == len(entries), "replacement_record_inventory")
         intents: dict[str, ReplacementIntent] = {}
-        done: set[str] = set()
-        for name in names:
+        done: dict[str, bytes] = {}
+        for name, raw in entries:
             if _INTENT.fullmatch(name):
-                raw = self._record(name)
-                _need(raw is not None, "replacement_record_missing")
-                intents[name] = parse_intent(name, cast(bytes, raw))
+                intents[name] = parse_intent(name, raw)
             elif _DONE.fullmatch(name):
-                done.add(name.removesuffix(".done.json") + ".json")
+                done[name.removesuffix(".done.json") + ".json"] = raw
             else:
                 raise ReplacementRejected("replacement_record_inventory")
-        _need(done <= intents.keys(), "replacement_unowned_completion")
+        _need(done.keys() <= intents.keys(), "replacement_unowned_completion")
         pending: list[ReplacementIntent] = []
+        completed_temporaries: list[str] = []
         for name, intent in intents.items():
             if name in done:
                 _need(
-                    self._record(intent.completion_name) == intent.completion_raw,
+                    done[name] == intent.completion_raw,
                     "replacement_completion_digest",
                 )
             if intent.namespace != self.io.namespace:
                 continue
             if name in done:
-                _need(
-                    self._temporary(intent) is None, "replacement_completed_temporary"
-                )
+                completed_temporaries.append(intent.temporary)
             else:
                 pending.append(intent)
+        _need(
+            not completed_temporaries or not self.io.has_temporary(tuple(completed_temporaries)),
+            "replacement_completed_temporary",
+        )
         _need(len(pending) <= 1, "replacement_ambiguous_pending")
         return tuple(pending)
 

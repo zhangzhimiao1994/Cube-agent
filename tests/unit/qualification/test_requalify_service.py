@@ -13,6 +13,7 @@ import pytest
 
 from agent_hub.qualification.issuance import IssuanceLedger
 from agent_hub.qualification.lifecycle import (
+    PublicationPlan,
     QualificationUnavailable,
     _canonical,
     _object,
@@ -20,7 +21,7 @@ from agent_hub.qualification.lifecycle import (
     sha256,
 )
 from agent_hub.qualification.postgres_ex import RootPostgresEX
-from agent_hub.qualification.publication import RootPublicationIO
+from agent_hub.qualification.publication import JournaledPublisher, RootPublicationIO
 from agent_hub.qualification.store import (
     InstallationPolicy,
     RootFileStore,
@@ -128,6 +129,76 @@ def model() -> tuple[InstallationPolicy, bytes, MemoryIO]:
         "issued_at": now.isoformat(), "valid_until": (now + timedelta(hours=6)).isoformat(),
         "identity": asdict(base.identity)})
     return base, evidence, MemoryIO(current, evidence)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", [None, "control_epoch", "claim_epoch", "protected_ids", "malformed_context"])
+async def test_active_prepared_renewal_requires_matching_identity_before_maintenance_recovery(
+    monkeypatch: pytest.MonkeyPatch, problem: str | None,
+) -> None:
+    from .test_requalify_order import Crash, World
+
+    world = World(api(), monkeypatch)
+    world.control.update(state="ACTIVE", epoch=6)
+    if problem == "control_epoch":
+        world.control["epoch"] = 7
+    if problem == "protected_ids":
+        world.control["protected_secret_ids"] = []
+
+    io = world.io
+    expected = io.current()
+    previous = parse_manifest(expected)
+    ledger = IssuanceLedger(io, max_lifetime_seconds=world.base.max_lifetime_seconds)
+    step = timedelta(seconds=1)
+    claim = ledger.begin(
+        expected_manifest=expected, policy_sha256=previous.policy_sha256,
+        epoch=5 if problem == "claim_epoch" else 6,
+        issued_at=previous.issued_at + step, valid_until=previous.valid_until + step,
+    )
+    evidence = {**_object(world.old_evidence, 131072), "valid_until": claim.valid_until.isoformat()}
+    raw_evidence = _canonical(evidence)
+    result = {"status": "EVIDENCE_RENDERED_NOT_INSTALLED", "blockers": [], "records": {"evidence": evidence}}
+    if problem == "malformed_context":
+        result["requalification_context"] = None
+    ledger.save_result(claim, result)
+    following = _canonical({
+        **_object(expected, 16384), "generation": previous.generation + 1,
+        "previous_sha256": sha256(expected), "evidence_sha256": sha256(raw_evidence),
+        "issued_at": claim.issued_at.isoformat(), "valid_until": claim.valid_until.isoformat(),
+    })
+    plan = PublicationPlan(expected, sha256(expected), following, raw_evidence)
+    ledger.prepare_publish(plan)
+    publisher = JournaledPublisher(io)
+    original_cas = io.replace_current
+
+    def crash_after_cas(old: bytes, new: bytes) -> None:
+        original_cas(old, new)
+        raise Crash("after renewal CAS")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(io, "replace_current", crash_after_cas)
+        with pytest.raises(Crash, match="after renewal CAS"):
+            publisher.commit(plan, operation_id=claim.operation_id)
+    head, journal = io.issuance(), io.journal()
+    assert head is not None and journal is not None
+    assert _object(head, 65536)["phase"] == _object(journal, 131072)["phase"] == "PREPARED"
+
+    def forbid_cas(old: bytes, new: bytes) -> None:
+        pytest.fail("renewal recovery must not replay current CAS")
+
+    monkeypatch.setattr(io, "replace_current", forbid_cas)
+    if problem is None:
+        assert await world.run(recover_only=True) == "NOT_REQUIRED"
+        assert (io.issuance(), io.journal()) == (head, journal)
+        assert publisher.recover() == "RECOVERED_COMMITTED"
+        assert ledger.recover() == "COMPLETED_NO_REISSUE"
+        assert ledger._head()[1] == claim and ledger.load_result() == result
+    else:
+        reason = "requalification_pending_context" if problem == "malformed_context" else "requalification_active_identity_changed"
+        with pytest.raises(QualificationUnavailable, match=reason):
+            await world.run(recover_only=True)
+        assert (io.issuance(), io.journal()) == (head, journal)
+    assert io.current() == following and world.renders == [] and world.spawns == 0
 
 
 @pytest.mark.asyncio

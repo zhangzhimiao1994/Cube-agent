@@ -13,7 +13,7 @@ from typing import Protocol, cast
 from .lifecycle import _need
 from .publication import _Groups, _PosixPublication, harden_root_process
 from .replacement import MAX_INTENT_BYTES, ReplacementIntent, parse_intent
-from .store import RootFileStore, RootNamespace, _name
+from .store import RootFileStore, RootNamespace, _name, stamp
 
 _RECORD = re.compile(r'replacement-[a-f0-9]{64}(?:\.done)?\.json')
 _TEMP = re.compile(r'\.qualification-[a-f0-9]{32}')
@@ -105,10 +105,25 @@ class RootReplacementIO:
         self.require_held()
         return root.read_optional(leaf, maximum=maximum)
 
-    def list_records(self) -> tuple[str,...]:
+    def read_records(self) -> tuple[tuple[str, bytes], ...]:
+        """Read the immutable record set through one verified control directory."""
         self.require_held()
-        with self.store.control.held() as parent:
-            return tuple(sorted(name for name in os.listdir(parent) if _RECORD.fullmatch(name)))
+        control = self.store.control
+        with control.held() as parent:
+            names = sorted(name for name in os.listdir(parent) if _RECORD.fullmatch(name))
+            records: list[tuple[str, bytes]] = []
+            identities = {}
+            for name in names:
+                with control._leaf_at(parent, name, MAX_INTENT_BYTES) as fd:
+                    records.append((name, control._read_bytes(fd, MAX_INTENT_BYTES)))
+                    identities[name] = stamp(os.fstat(fd))
+            _need(
+                names == sorted(name for name in os.listdir(parent) if _RECORD.fullmatch(name))
+                and all(identities[name] == stamp(os.stat(name, dir_fd=parent, follow_symlinks=False))
+                        for name in names),
+                'replacement_record_inventory_changed',
+            )
+            return tuple(records)
 
     def read_record(self, name: str) -> bytes | None:
         _need(_RECORD.fullmatch(name) is not None,'replacement_record_name')
@@ -161,13 +176,24 @@ class RootReplacementIO:
         _need(_TEMP.fullmatch(leaf) is not None,'replacement_temporary_name')
         return self._read(self.target,leaf,131072)
 
+    def has_temporary(self, leaves: tuple[str, ...]) -> bool:
+        """Check completed names for absence without reopening their ancestors."""
+        self.require_held()
+        _need(all(_TEMP.fullmatch(leaf) is not None for leaf in leaves), 'replacement_temporary_name')
+        with self.target.held() as parent:
+            for leaf in leaves:
+                try:
+                    os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                return True
+        return False
+
     def create_temporary(self, leaf: str, raw: bytes) -> None:
         _need(_TEMP.fullmatch(leaf) is not None,'replacement_temporary_name')
         owners=[]
-        for name in self.list_records():
+        for name, owner_raw in self.read_records():
             if name.endswith('.done.json'): continue
-            owner_raw=self.read_record(name)
-            assert owner_raw is not None
             intent=parse_intent(name,owner_raw)
             if intent.namespace==self.namespace and intent.temporary==leaf:
                 owners.append(intent)
@@ -194,9 +220,8 @@ class RootReplacementIO:
         self.require_held()
         _need(target in _ALLOWED[self.namespace] and _TEMP.fullmatch(temporary) is not None,'replacement_target')
         candidates=[]
-        for name in self.list_records():
+        for name, raw in self.read_records():
             if name.endswith('.done.json'): continue
-            raw=self.read_record(name);assert raw is not None
             intent=parse_intent(name,raw)
             if intent.namespace==self.namespace and intent.temporary==temporary and intent.target_leaf==target:
                 candidates.append(intent)
