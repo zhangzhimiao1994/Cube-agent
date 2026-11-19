@@ -6,13 +6,14 @@ boundaries below support crash tests; the installed entry uses only root ones.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast
 
 from .issuance import Claim, IssuanceIO, IssuanceLedger
 from .lifecycle import (
+    PublicationPlan,
     QualificationUnavailable,
     _canonical,
     _need,
@@ -45,9 +46,34 @@ class Issuer(Protocol):
 class MaintenanceService:
     def __init__(self, io: ServiceIO, policy: InstallationPolicy, policy_sha256: str,
                  frame: Callable[[], AbstractAsyncContextManager[IdentityFrame]],
-                 collector: Collector, issuer: Issuer) -> None:
+                 collector: Collector, issuer: Issuer, *,
+                 reconcile_files: Callable[[IdentityFrame], Awaitable[None]] | None = None) -> None:
         self.io, self.policy, self.policy_sha256 = io, policy, policy_sha256
         self.frame, self.collector, self.issuer = frame, collector, issuer
+        self.reconcile_files = reconcile_files
+
+    def _plan(self, claim: Claim, old_evidence: bytes, result: dict[str, object],
+              now: datetime) -> PublicationPlan:
+        records = cast(dict[str, object], result["records"])
+        return prepare_online_publication(expected_manifest=claim.expected_manifest,
+            old_evidence=old_evidence, issuer_result=result, new_evidence=_canonical(records["evidence"]),
+            now=now, issued_at=claim.issued_at, live_identity=self.policy.identity,
+            policy_sha256=self.policy_sha256, max_lifetime_seconds=self.policy.max_lifetime_seconds,
+            observation_max_age_seconds=self.policy.observation_max_age_seconds)
+
+    def _preview_recovery(
+        self, ledger: IssuanceLedger, held: IdentityFrame,
+    ) -> tuple[Claim, str, PublicationPlan] | None:
+        pending = ledger.preview_unrecorded_result()
+        if pending is None:
+            return None
+        claim, digest, result = pending
+        if (claim.policy_sha256 != self.policy_sha256 or claim.epoch != held.epoch
+                or claim.expected_manifest != self.io.current()):
+            return None
+        current = parse_manifest(claim.expected_manifest)
+        old_evidence = self.io.evidence(current.evidence_sha256)
+        return claim, digest, self._plan(claim, old_evidence, result, datetime.now(UTC))
 
     async def run(self, *, recover_only: bool = False) -> str:
         ledger = IssuanceLedger(self.io, max_lifetime_seconds=self.policy.max_lifetime_seconds)
@@ -56,13 +82,21 @@ class MaintenanceService:
         # call; releasing PG SH after collection would create a TOCTOU permit.
         async with self.frame() as held:
             _need(held.policy_sha256 == self.policy_sha256, "maintenance_policy_changed")
+            # Check the original result's freshness under the live identity
+            # locks before filesystem and ledger recovery can delay it.
+            try:
+                preview = self._preview_recovery(ledger, held)
+            except QualificationUnavailable:
+                # An incomplete filesystem view may require reconciliation
+                # first. Only a validated preview can carry its plan forward.
+                preview = None
+            if self.reconcile_files is not None:
+                await self.reconcile_files(held)
             publisher.recover()
             state = ledger.recover()
             if state == "HELD_UNKNOWN":
                 return state
-            # A recovered saved result may be published below, never issued again.
-            if (state in {"COMPLETED_NO_REISSUE", "RESULT_RECOVERED_NO_REISSUE"}
-                    and state == "COMPLETED_NO_REISSUE"):
+            if state == "COMPLETED_NO_REISSUE":
                 return state
             if recover_only and state not in {"RESULT_RECOVERED_NO_REISSUE", "RESULT_SAVED"}:
                 return state
@@ -72,18 +106,27 @@ class MaintenanceService:
                   and current.identity == self.policy.identity
                   and current.state == "ACTIVE", "maintenance_identity_changed")
             resume = state in {"RESULT_SAVED", "RESULT_RECOVERED_NO_REISSUE"}
-            now = datetime.now(UTC)
-            if not resume and (current.valid_until-now).total_seconds() > self.policy.renew_before_seconds:
+            if not resume and (current.valid_until-datetime.now(UTC)).total_seconds() > self.policy.renew_before_seconds:
                 return "NOT_DUE"
             old_evidence = self.io.evidence(current.evidence_sha256)
+            plan = None
             if resume:
-                _head, claim = ledger._head()
+                head, claim = ledger._head()
                 _need(claim.epoch == held.epoch and claim.expected_manifest == expected,
                       "maintenance_recovery_identity_changed")
-                if (now-claim.issued_at).total_seconds() > self.policy.observation_max_age_seconds:
+                if preview is not None and state == "RESULT_RECOVERED_NO_REISSUE":
+                    original, digest, plan = preview
+                    _need(original == claim and head["result_sha256"] == digest,
+                          "maintenance_recovery_result_changed")
+                now = datetime.now(UTC)
+                if now >= claim.valid_until or (
+                    plan is None and
+                    (now-claim.issued_at).total_seconds() > self.policy.observation_max_age_seconds
+                ):
                     ledger.abort_unpublished("result_stale")
                     return "ABORTED_STALE_NO_REISSUE"
-                result = ledger.load_result()
+                if plan is None:
+                    plan = self._plan(claim, old_evidence, ledger.load_result(), datetime.now(UTC))
             else:
                 observation = await self.collector.collect(held)
                 issued_at = datetime.now(UTC)
@@ -97,13 +140,7 @@ class MaintenanceService:
                 except Exception:  # noqa: BLE001 - no exception message/source/secret exits.
                     ledger.recover()  # no result -> durable HELD_UNKNOWN, never another issue.
                     raise QualificationUnavailable("maintenance_unknown") from None
-            records = cast(dict[str, object], result["records"])
-            evidence = _canonical(records["evidence"])
-            plan = prepare_online_publication(expected_manifest=expected,
-                old_evidence=old_evidence, issuer_result=result, new_evidence=evidence,
-                now=datetime.now(UTC), issued_at=claim.issued_at, live_identity=self.policy.identity,
-                policy_sha256=self.policy_sha256, max_lifetime_seconds=self.policy.max_lifetime_seconds,
-                observation_max_age_seconds=self.policy.observation_max_age_seconds)
+                plan = self._plan(claim, old_evidence, result, datetime.now(UTC))
             ledger.prepare_publish(plan)
             publisher.commit(plan, operation_id=claim.operation_id)
             ledger.complete()

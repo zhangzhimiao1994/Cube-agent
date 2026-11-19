@@ -146,6 +146,77 @@ async def test_slow_result_save_does_not_extend_publication_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("observed_age", "bookkeeping_seconds", "outcome"),
+    [(23, 15, "COMMITTED"), (31, 1, "ABORTED_STALE_NO_REISSUE"),
+     (23, 21600, "ABORTED_STALE_NO_REISSUE"), (23, 1, "CHANGED_RESULT")],
+)
+async def test_pending_result_recovery_checks_freshness_before_bookkeeping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    observed_age: int, bookkeeping_seconds: int, outcome: str,
+) -> None:
+    from agent_hub.qualification import maintenance
+    from agent_hub.qualification.issuance import IssuanceLedger
+    from agent_hub.qualification.lifecycle import QualificationUnavailable, parse_manifest
+
+    service, io, events, issuer = setup(tmp_path)
+    before = io.current()
+    issued_at = datetime.now(UTC)
+    claim = IssuanceLedger(io, max_lifetime_seconds=21600).begin(
+        expected_manifest=before, policy_sha256="a" * 64, epoch=7, issued_at=issued_at,
+        valid_until=issued_at + timedelta(seconds=21600),
+    )
+    record = json.loads(io.evidence(parse_manifest(before).evidence_sha256))
+    record["valid_until"] = claim.valid_until.isoformat()
+    raw = wire({"version": 1, "operation_id": claim.operation_id,
+                "claim_sha256": claim.claim_sha256,
+                "result": {"status": "EVIDENCE_RENDERED_NOT_INSTALLED", "blockers": [],
+                           "records": {"evidence": record}}})
+    # The original worker fsynced the result and died before writing RESULT_SAVED.
+    io.save_result(claim.operation_id, raw)
+    now = issued_at + timedelta(seconds=observed_age)
+    write = io.write_issuance
+
+    def slow_write(raw_head: bytes) -> None:
+        nonlocal now
+        write(raw_head)
+        if json.loads(raw_head)["phase"] == "RESULT_SAVED":
+            now += timedelta(seconds=bookkeeping_seconds)
+
+    async def reconcile(held: IdentityFrame) -> None:
+        nonlocal now
+        assert held.epoch == claim.epoch and events[-1] == "SH-enter"
+        events.append("reconcile")
+        now += timedelta(seconds=8)
+        if outcome == "CHANGED_RESULT":
+            altered = json.loads(raw)
+            altered["result"]["diagnostic"] = "a different envelope with the same evidence"
+            original_read = io.read_result
+            monkeypatch.setattr(io, "read_result", lambda op: wire(altered)
+                                if op == claim.operation_id else original_read(op))
+
+    service.reconcile_files = reconcile
+    monkeypatch.setattr(io, "write_issuance", slow_write)
+    monkeypatch.setattr(maintenance, "datetime", SimpleNamespace(now=lambda _tz: now))
+    if outcome == "CHANGED_RESULT":
+        with pytest.raises(QualificationUnavailable, match="maintenance_recovery_result_changed"):
+            await service.run(recover_only=True)
+        assert io.current() == before and io.journal() is None and issuer.calls == 0
+        return
+    assert await service.run(recover_only=True) == outcome
+    assert events == ["SH-enter", "reconcile", "SH-exit"] and issuer.calls == 0
+    assert io.read_result(claim.operation_id) == raw
+    if outcome == "COMMITTED":
+        current = parse_manifest(io.current())
+        assert current.generation == parse_manifest(before).generation + 1
+        assert current.issued_at == claim.issued_at and current.valid_until == claim.valid_until
+        assert json.loads(cast(bytes, io.head))["phase"] == "COMPLETED"
+    else:
+        assert io.current() == before and io.journal() is None
+        assert json.loads(cast(bytes, io.head))["reason"] == "result_stale"
+
+
+@pytest.mark.asyncio
 async def test_unknown_never_even_collects_or_changes_pointer(tmp_path: Path) -> None:
     service, io, events, issuer = setup(tmp_path)
     from agent_hub.qualification.issuance import IssuanceLedger

@@ -248,6 +248,18 @@ class IssuanceLedger:
               "issuance_result_digest")
         return self._result(cast(bytes, raw), claim)
 
+    def preview_unrecorded_result(self) -> tuple[Claim, str, dict[str, object]] | None:
+        """Read original result bytes before recovery writes their ledger head."""
+        if self.io.issuance() is None:
+            return None
+        head, claim = self._head()
+        if head["phase"] not in {"CLAIMED", "HELD_UNKNOWN"}:
+            return None
+        raw = self.io.read_result(claim.operation_id)
+        if raw is None:
+            return None
+        return claim, sha256(raw), self._result(raw, claim)
+
     def prepare_publish(self, plan: PublicationPlan) -> None:
         head, claim = self._head()
         _need(head["phase"] == "RESULT_SAVED", "issuance_not_result_saved")

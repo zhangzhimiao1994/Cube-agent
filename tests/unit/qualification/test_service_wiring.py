@@ -80,13 +80,16 @@ async def test_installed_timer_entry_consumes_requal_api_and_recovers_inside_act
 
     class Maintenance:
         def __init__(self, io: object, actual_policy: object, digest: str, frame_factory: Any,
-                     collector: object, issuer: object) -> None:
+                     collector: object, issuer: object, *, reconcile_files: Any) -> None:
             assert actual_policy is policy
             self.frame_factory = frame_factory
+            self.reconcile_files = reconcile_files
 
         async def run(self, *, recover_only: bool) -> str:
             assert recover_only
             async with self.frame_factory() as actual:
+                assert actual is frame and held['frame']
+                await self.reconcile_files(actual)
                 assert actual is frame and events[-1] == 'recover-in-frame'
                 events.append('collect-and-issue-boundary')
             return 'RECOVERED'
