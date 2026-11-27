@@ -4220,17 +4220,19 @@ class AutoGenDiscussionRuntime:
                           and not {"generated_project_contract_version", "generated_project_preparation"}
                           .intersection(context.routing_decision)
                           and self._repair_phase is None and not project_repair_selected(context))
-            stable_turns = turn_scope and (restored is None or turn_base is not None)
+            settled_boundary = (not durability.model_entries
+                                and durability._tool_cursor == durability.engineering_tool_prefix
+                                == len(durability.tool_entries))
+            stable_turns = turn_scope and (turn_base is not None or settled_boundary)
             if turn_base is not None and not stable_turns:
                 raise RuntimeExecutionError("discussion turn base is incompatible")
-            source_task = self._task_text(context) if stable_turns else ""
             tracked_roles = (*self.participant_ids, FINAL_REPORT_ACTOR)
             resumed_turn = turn_base is not None
 
-            def turn_binding(tool_prefix: int) -> DiscussionTurnBinding:
+            def turn_binding(owned_task: str, tool_prefix: int) -> DiscussionTurnBinding:
                 return DiscussionTurnBinding(
                     context.tenant_id, context.run_id, self._plan.digest,
-                    hashlib.sha256(source_task.encode()).hexdigest(), _AUTOGEN_VERSION,
+                    hashlib.sha256(owned_task.encode()).hexdigest(), _AUTOGEN_VERSION,
                     tracked_roles, model_cursor=0, tool_cursor=tool_prefix,
                 )
 
@@ -4240,7 +4242,7 @@ class AutoGenDiscussionRuntime:
                 if resumed_turn:
                     resumed_turn = False
                     return speaker  # Reuse the checkpoint for exactly the restored turn.
-                if not stable_turns or durability is None or handoff_task != source_task:
+                if not stable_turns or durability is None or handoff_task is None:
                     return speaker
                 if (durability.model_entries or durability._model_cursor != 0
                         or durability._tool_cursor != durability.engineering_tool_prefix
@@ -4258,10 +4260,11 @@ class AutoGenDiscussionRuntime:
                             break
                         await asyncio.sleep(0.001)
                     value, digest = seal_discussion_turn_base(
-                        binding=turn_binding(durability.engineering_tool_prefix),
-                        owned_task=source_task, team_state=snapshot,
+                        binding=turn_binding(handoff_task, durability.engineering_tool_prefix),
+                        owned_task=handoff_task, team_state=snapshot,
                     )
-                    anchor = Artifact(id=uuid4(), type=_TURN_BASE, producer="agent_hub", content={
+                    anchor = Artifact(id=uuid4(), type=_TURN_BASE, producer="agent_hub",
+                                      source_ids=tuple(str(item.id) for item in handoff_transcript), content={
                         "base": value, "sha256": digest, "turns": base_termination._turns,
                         "votes": tuple(sorted(base_termination._votes)),
                     })
@@ -4282,7 +4285,7 @@ class AutoGenDiscussionRuntime:
                     "do not treat [COMPLETE] or consensus text as delivery. Return only one speaker name."
                 )
             if continuation or checkpoint_ack or reports or pretool_replanning:
-                team_options["selector_func"] = checkpointed_selector if stable_turns else continue_writer
+                team_options["selector_func"] = checkpointed_selector if turn_scope else continue_writer
             if delivery_review:
                 team_options["selector_func"] = select_review
             if reports:
@@ -4336,7 +4339,7 @@ class AutoGenDiscussionRuntime:
             stream: Any = None
 
             async def stream_after_approval() -> AsyncIterator[Any]:
-                nonlocal handoff_transcript, handoff_task
+                nonlocal handoff_transcript, handoff_task, stable_turns
                 assert durability is not None
                 if (restored is not None and durability.repair_phase is not None
                         and durability.engineering_tool_prefix < len(durability.tool_entries)):
@@ -4395,6 +4398,8 @@ class AutoGenDiscussionRuntime:
                     else:
                         await durability.compact(preserve_engineering=True)
                         await durability._checkpoint()
+                        # The new team may start only from this acknowledged approval boundary.
+                        stable_turns = turn_scope
                 handoff_transcript = () if delivery_review else tuple(message_artifacts)
                 task = review_task if delivery_review else self._task_text(context, handoff_transcript)
                 if durability.repair_phase is not None:
@@ -4418,8 +4423,11 @@ class AutoGenDiscussionRuntime:
                         raise ToolOutcomeUncertain("capability outcome is uncertain")
                     content = turn_base.content
                     try:
+                        texts = {str(item.id): item for item in message_artifacts}
+                        handoff_transcript = tuple(texts[item_id] for item_id in turn_base.source_ids)
+                        source_task = self._task_text(context, handoff_transcript)
                         saved_task, state = open_discussion_turn_base(
-                            content["base"], expected_binding=turn_binding(durability.engineering_tool_prefix),
+                            content["base"], expected_binding=turn_binding(source_task, durability.engineering_tool_prefix),
                             expected_sha256=cast(str, content["sha256"]),
                         )
                         turns, votes = content["turns"], content["votes"]
@@ -4433,9 +4441,10 @@ class AutoGenDiscussionRuntime:
                         raise RuntimeExecutionError("discussion turn base is invalid") from None
                     base_termination._turns = turns
                     base_termination._votes = set(cast(tuple[str, ...], votes))
-                    handoff_transcript, handoff_task = (), saved_task
+                    handoff_task = saved_task
                     # The final message in a restored completed round was already published.
-                    if durability.engineering_tool_prefix or turns > 1:
+                    # An approved tool prefix alone does not imply a round in this team.
+                    if turns > 1:
                         round_published.set()
                 child_stream = team.run_stream(
                     task=None if turn_base is not None else task,
@@ -5355,6 +5364,7 @@ class AutoGenDiscussionRuntime:
                             if isinstance(entry.get("artifact_id"), str)}
             if turn_base is not None:
                 required_ids.add(str(turn_base.id))
+                required_ids.update(turn_base.source_ids)
                 artifacts = (*artifacts, turn_base)
             if (type(context.routing_decision.get(FINAL_REPORT_POLICY)) is int
                     and context.routing_decision.get(FINAL_REPORT_POLICY) == 1):
