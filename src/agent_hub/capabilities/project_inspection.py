@@ -45,21 +45,24 @@ class ProjectInspectionError(RuntimeError):
 
 
 class PythonCatalogQueryInvalid(ProjectInspectionError):
-    """A pure catalog query failed validation before any inspection was attempted."""
+    """A catalog query cannot return a valid page for this run."""
 
 
 @dataclass(frozen=True, slots=True)
 class PythonCatalogQueryFeedback:
     """A delivered rejection observation; never an inspection or execution receipt."""
 
+    empty_placeholder: bool = False
+
     def to_payload(self) -> Mapping[str, JsonValue]:
         return {
             'schema_version': 1,
             'kind': 'project_inspection_query_feedback',
             'status': 'rejected',
-            'reason_code': 'python_catalog_query_invalid',
+            'reason_code': ('project_inspection_arguments_invalid' if self.empty_placeholder
+                            else 'python_catalog_query_invalid'),
             'inspection_performed': False,
-            'correction': (
+            'correction': 'Call project.inspect with {} and omit the empty field.' if self.empty_placeholder else (
                 'Correct the python_catalog query, or call project.inspect with {} to inspect '
                 'the current catalog. Use its observed lowercase 64-hex catalog_sha256; '
                 'offset must be an integer from 0 to 1000; supplied names must contain '
@@ -70,7 +73,9 @@ class PythonCatalogQueryFeedback:
 
 def is_python_catalog_query_feedback(value: Mapping[str, JsonValue]) -> bool:
     """Recognize only the complete fixed rejection; it grants no inspection evidence."""
-    expected = PythonCatalogQueryFeedback().to_payload()
+    expected = PythonCatalogQueryFeedback(
+        empty_placeholder=value.get('reason_code') == 'project_inspection_arguments_invalid',
+    ).to_payload()
     return (set(value) == set(expected)
             and all(type(value[key]) is type(item) and value[key] == item
                     for key, item in expected.items()))
@@ -137,11 +142,11 @@ def python_catalog_projection(
     if query is None and _python_catalog_size(raw) <= _CATALOG_BYTES:
         return raw
     if query is not None and query.catalog_sha256 != profile.catalog_sha256:
-        raise ProjectInspectionError('python_catalog_changed')
+        raise PythonCatalogQueryInvalid('python_catalog_changed')
     names, offset = ((), 0) if query is None else (query.names, query.offset)
     matches = tuple(wheel for wheel in profile.catalog if not names or wheel.name in names)
     if offset > len(matches):
-        raise ProjectInspectionError('python_catalog_offset_invalid')
+        raise PythonCatalogQueryInvalid('python_catalog_offset_invalid')
 
     def page(rows: list[JsonValue]) -> dict[str, JsonValue]:
         end = offset + len(rows)
@@ -171,6 +176,29 @@ def python_catalog_projection(
 
 class _RunRepository(Protocol):
     async def get(self, tenant_id: UUID, run_id: UUID) -> object: ...
+
+
+async def observed_node_project(*, repository: object, tenant_id: UUID, run_id: UUID) -> bool:
+    try:
+        record = await cast(_RunRepository, repository).get(tenant_id, run_id)
+        authorized_workspace_scope(record, tenant_id=tenant_id, run_id=run_id)
+    except Exception:  # noqa: BLE001 - do not expose repository or other-scope details.
+        raise ProjectInspectionError('project inspection scope unavailable') from None
+    routing = getattr(record, 'routing_decision', None)
+    if not isinstance(routing, Mapping) or type(routing.get('project_input_contract_version')) is not int:
+        return False
+    prepared = routing.get('project_input_preparation')
+    if (routing['project_input_contract_version'] != 1 or not isinstance(prepared, Mapping)
+            or type(prepared.get('schema_version')) is not int or prepared['schema_version'] != 1
+            or prepared.get('phase') != 'observed'):
+        return False
+    observation = prepared.get('observation')
+    verification = observation.get('verification') if isinstance(observation, Mapping) else None
+    runtime = verification.get('runtime') if isinstance(verification, Mapping) else None
+    return isinstance(runtime, Mapping) and all(
+        isinstance(value := runtime.get(name), str) and re.fullmatch(r'v?[0-9][A-Za-z0-9.+-]{0,63}', value)
+        for name in ('node', 'npm')
+    )
 
 
 async def project_inspection_scope(

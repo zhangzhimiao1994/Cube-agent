@@ -12,6 +12,7 @@ from agent_hub.capabilities.project_inspection import is_python_catalog_query_fe
 from agent_hub.runtime.contracts import Artifact, JsonValue, TaskContext
 from agent_hub.runtime.crew.workspace_maintenance_delivery import (
     _file_metadata,
+    confirmed_workspace_write_rejection,
     maintenance_delivery_ready,
 )
 from agent_hub.runtime.engineering_actions import EngineeringProgress
@@ -59,7 +60,7 @@ def engineering_action_progress(
     known: dict[str, tuple[str, str, int]] = python_initial_files(context) if python else {}
     for _, key, row in sorted(rows):
         name, status = row.get('name'), row.get('status')
-        if status in {'prepared', 'running', 'uncertain', 'UNKNOWN'}:
+        if status not in {'succeeded', 'failed', 'rejected'}:
             return uncertain
         if name not in {'project.inspect', 'workspace.write_text', 'project.verify', 'workspace.bundle'}:
             if status == 'succeeded' and name not in {
@@ -75,6 +76,8 @@ def engineering_action_progress(
         if result is None:
             return uncertain
         if status == 'rejected':
+            if name == 'workspace.write_text' and not confirmed_workspace_write_rejection(row, artifacts[key], result):
+                return uncertain
             continue
         if name == 'project.inspect' and status == 'succeeded':
             if is_python_catalog_query_feedback(result):
@@ -188,6 +191,8 @@ def engineering_delivery_ready(
         position = cast(Position, coordinates)
         if attempt is not None and position[:2] >= (attempt, cast(int, round_index)):
             continue
+        if row.get("status") not in {"succeeded", "failed", "rejected"}:
+            return False
         rows.append((position, key, row))
     if not rows or len({position for position, _, _ in rows}) != len(rows):
         return False
@@ -214,6 +219,8 @@ def engineering_delivery_ready(
         name = row.get("name")
         if name in {"workspace.write_text", "project.verify", "workspace.bundle"}:
             result = _trusted_result(key, row, actor, artifacts)
+            if result is not None and confirmed_workspace_write_rejection(row, artifacts[key], result):
+                continue
             if row.get("status") != "succeeded" or result is None:
                 if name == "project.verify" and row.get("status") in {"failed", "rejected"}:
                     verified, ready = None, False

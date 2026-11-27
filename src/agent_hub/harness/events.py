@@ -316,6 +316,11 @@ def safe_tool_event_payload(
     replay_safe: bool | None = None,
     failure_kind: str | None = None,
 ) -> Mapping[str, JsonValue]:
+    if name == "project.inspect" and status == "succeeded" and result is not None:
+        from agent_hub.capabilities.project_inspection import is_python_catalog_query_feedback
+
+        if is_python_catalog_query_feedback(result):
+            status = "rejected"
     payload: dict[str, JsonValue] = {
         "schema_version": 1,
         "status": status,

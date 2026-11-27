@@ -177,6 +177,13 @@ _VERIFICATION_PERMISSION_CODES = frozenset({
     "python_project_install_approval_required", "input_supply_approval_required",
 })
 GENERIC_MODEL_GATEWAY_FAILURE = "model gateway failed"
+_CAPACITY_REQUEST_TOO_LARGE_LEGACY = "model request exceeds capacity token limit"
+_CAPACITY_REQUEST_TOO_LARGE = f"{GENERIC_MODEL_GATEWAY_FAILURE}: model request exceeds configured capacity"
+_CAPACITY_REQUEST_TOO_LARGE_FORMS = (
+    _CAPACITY_REQUEST_TOO_LARGE,
+    _CAPACITY_REQUEST_TOO_LARGE_LEGACY,
+    f"{GENERIC_MODEL_GATEWAY_FAILURE}: {_CAPACITY_REQUEST_TOO_LARGE_LEGACY}",
+)
 LEGACY_GENERIC_FAILURES = frozenset(
     {
         "model gateway failed",
@@ -246,7 +253,7 @@ def safe_model_gateway_failure_reason(error: Exception) -> str | None:
     if isinstance(error, ModelContextWindowExceeded):
         return f"{GENERIC_MODEL_GATEWAY_FAILURE}: model context window exceeded"
     if isinstance(error, CapacityRequestTooLarge):
-        return f"{GENERIC_MODEL_GATEWAY_FAILURE}: model request exceeds capacity token limit"
+        return _CAPACITY_REQUEST_TOO_LARGE
     if isinstance(error, CapacityQueueFull):
         return f"{GENERIC_MODEL_GATEWAY_FAILURE}: model capacity queue is full"
     if isinstance(error, CapacityWaitTimeout):
@@ -375,6 +382,14 @@ def is_public_project_prerequisite_text(value: object) -> bool:
     return _prerequisite_failure_parts(value) is not None
 
 
+def _sanitize_capacity_request_reason(reason: str, fallback: str) -> str:
+    if reason in _CAPACITY_REQUEST_TOO_LARGE_FORMS:
+        return _CAPACITY_REQUEST_TOO_LARGE
+    if reason.startswith(_CAPACITY_REQUEST_TOO_LARGE_FORMS):
+        return fallback
+    return reason
+
+
 def safe_runtime_failure_reason(error: Exception, *, fallback: str = "runtime_failed") -> str:
     gateway_reason = safe_model_gateway_failure_reason(error)
     if gateway_reason is not None:
@@ -384,7 +399,7 @@ def safe_runtime_failure_reason(error: Exception, *, fallback: str = "runtime_fa
     )
     if prerequisite is not None:
         return "project prerequisite blocked: " + str(prerequisite["reason"])
-    reason = normalize_failure_reason(str(error))
+    reason = _sanitize_capacity_request_reason(normalize_failure_reason(str(error)), fallback)
     verification = _project_verification_parts(reason)
     if verification is not None:
         _, _, summary, child_mode = verification
@@ -556,7 +571,9 @@ def runtime_failure_diagnostic_from_reason(
 ) -> RuntimeFailureDiagnostic:
     """Classify an already-redacted failure reason into UI/operator hints."""
 
-    normalized = normalize_failure_reason(reason or "") or "runtime_failed"
+    normalized = _sanitize_capacity_request_reason(
+        normalize_failure_reason(reason or "") or "runtime_failed", "runtime_failed",
+    )
     verification = _project_verification_parts(normalized)
     if verification is not None:
         code, backend, summary, child_mode = verification
@@ -1154,7 +1171,7 @@ def _model_gateway_diagnostic(
             retryable=False,
             suggested_action="先压缩输入和工具历史，使其符合已配置的上下文窗口，再发起新调用；不原样重复请求或放宽窗口限制。",
         )
-    if "model request exceeds capacity token limit" in lowered:
+    if lowered == _CAPACITY_REQUEST_TOO_LARGE:
         return _base_diagnostic(
             reason,
             error_stage="model_capacity",

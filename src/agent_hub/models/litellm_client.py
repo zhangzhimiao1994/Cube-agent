@@ -419,12 +419,7 @@ def _validate_transport_request(
     return None
 
 
-def _official_deepseek_auto_tool_choice(api_base: str, wire_model: object) -> bool:
-    # Official Flash defaults to thinking, where named/required choices are
-    # unsupported. Match the actual destination/model, never a provider label.
-    # https://api-docs.deepseek.com/api/create-chat-completion/
-    if type(wire_model) is not str or wire_model not in {"deepseek-flash", "deepseek-v4-flash"}:
-        return False
+def _is_official_deepseek_chat_base(api_base: str) -> bool:
     try:
         base = urlsplit(api_base)
         return (
@@ -441,6 +436,15 @@ def _official_deepseek_auto_tool_choice(api_base: str, wire_model: object) -> bo
         return False
 
 
+def _official_deepseek_auto_tool_choice(api_base: str, wire_model: object) -> bool:
+    # Official Flash defaults to thinking, where named/required choices are unsupported.
+    return (
+        type(wire_model) is str
+        and wire_model in {"deepseek-flash", "deepseek-v4-flash"}
+        and _is_official_deepseek_chat_base(api_base)
+    )
+
+
 def _chat_completion_create_kwargs(
     deployment: Deployment,
     request: ModelRequest,
@@ -451,22 +455,41 @@ def _chat_completion_create_kwargs(
         raise ValueError("native continuation deployment or protocol is incompatible")
     if stream and request.native_tool_continuation:
         raise ValueError("native continuation streaming is unsupported")
+    model = deployment.request_model or deployment.provider_model
+    messages = _messages(request)
     create_kwargs: dict[str, object] = {
-        "model": deployment.request_model or deployment.provider_model,
-        "messages": _messages(request),
+        "model": model,
+        "messages": messages,
         "max_completion_tokens": request.max_output_tokens,
         "timeout": request.timeout_seconds,
         "stream": stream,
     }
     if request.response_schema is not None:
-        create_kwargs["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": request.response_schema.name,
-                "schema": _json_mutable(cast(JsonValue, request.response_schema.schema)),
-                "strict": True,
-            },
-        }
+        schema = _json_mutable(cast(JsonValue, request.response_schema.schema))
+        if (
+            model in {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"}
+            and _is_official_deepseek_chat_base(deployment.api_base)
+        ):
+            # The official Chat API accepts JSON Object with an explicit prompt;
+            # the runtime still validates the original schema before accepting output.
+            # https://api-docs.deepseek.com/api/create-chat-completion/
+            instruction = (
+                f"When responding with a final result, return one JSON object conforming to "
+                f"the {request.response_schema.name} schema:\n{json.dumps(schema, ensure_ascii=False)}"
+            )
+            first = messages[0] if messages else {}
+            system_content = first.get("content")
+            if first.get("role") == "system" and isinstance(system_content, str):
+                first["content"] = f"{system_content}\n\n{instruction}"
+            else:
+                messages.insert(0, {"role": "system", "content": instruction})
+            create_kwargs["response_format"] = {"type": "json_object"}
+            create_kwargs["max_tokens"] = create_kwargs.pop("max_completion_tokens")
+        else:
+            create_kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": request.response_schema.name, "schema": schema, "strict": True},
+            }
     if request.tools:
         create_kwargs["tools"] = _tools(request.tools)
         create_kwargs["tool_choice"] = (

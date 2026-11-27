@@ -25,16 +25,25 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Never, Protocol, cast
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from jsonschema import Draft202012Validator, SchemaError
 from jsonschema.protocols import Validator
 from jsonschema.validators import validator_for
 
 from agent_hub.auth.models import Role
-from agent_hub.capabilities.project_verification import validated_project_failure_payload
+from agent_hub.capabilities.project_baselines import ProjectBaselineReference
+from agent_hub.capabilities.project_contracts import ManagedProjectInput
+from agent_hub.capabilities.project_contracts import _path as _project_contract_path
+from agent_hub.capabilities.project_verification import (
+    ProjectVerificationError,
+    validated_original_observation,
+    validated_project_failure_payload,
+)
 from agent_hub.capabilities.runtime import RuntimeCapabilityError
+from agent_hub.capabilities.scoped_read import ScopedReadError, authorized_workspace_scope
 from agent_hub.capabilities.tools.builtin_contracts import (
     builtin_tool_description,
     builtin_tool_input_schema,
@@ -114,6 +123,11 @@ from agent_hub.runtime.crew.plan import (
     DispatchPlan,
     DispatchStep,
     InvalidDispatchPlan,
+)
+from agent_hub.runtime.crew.workspace_maintenance_delivery import (
+    PROTECTED_WORKSPACE_WRITE_MESSAGE,
+    PROTECTED_WORKSPACE_WRITE_REASON,
+    WORKSPACE_WRITE_PATH_REJECTIONS,
 )
 from agent_hub.runtime.engineering_actions import required_engineering_action
 from agent_hub.runtime.failure_reason import (
@@ -709,6 +723,127 @@ def _is_read_context_tool(name: str) -> bool:
     return name in {"read_context", "workspace_read", "workspace.read"}
 
 
+def _reads_downstream_workspace_inputs(step: DispatchStep) -> bool:
+    return bool(step.depends_on) and any(_is_read_context_tool(name) for name in step.tools)
+
+
+def _has_workspace_read_scope(context: TaskContext) -> bool:
+    try:
+        authorized_workspace_scope(
+            SimpleNamespace(
+                tenant_id=context.tenant_id, id=context.run_id, routing_decision=context.routing_decision,
+            ),
+            tenant_id=context.tenant_id,
+            run_id=context.run_id,
+        )
+    except ScopedReadError:
+        return False
+    return True
+
+
+def _authorized_run_attachment_reference(
+    context: TaskContext, inputs: tuple[Artifact, ...],
+) -> Artifact | None:
+    candidates = tuple(item for item in inputs if item.producer == "run_attachment_references")
+    if not candidates or not _has_workspace_read_scope(context):
+        return None
+    # Match the service's exact tenant/run/attachment-bound input, not a producer label
+    # inherited from another turn or from a dependency result.
+    from agent_hub.runs.service import _run_attachment_context
+
+    expected = _run_attachment_context(context.tenant_id, context.run_id, context.routing_decision)
+    return next((item for item in candidates if item == expected), None)
+
+
+def _original_source_preview_matches(source: object, reference: ProjectBaselineReference) -> bool:
+    if not isinstance(source, Mapping) or set(source) != {"files", "file_count", "included_count", "truncated"}:
+        return False
+    files = source["files"]
+    if (
+        not isinstance(files, tuple)
+        or type(source["file_count"]) is not int or source["file_count"] != reference.file_count
+        or type(source["included_count"]) is not int or source["included_count"] != len(files)
+        or len(files) > reference.file_count
+        or source["truncated"] is not (len(files) < reference.file_count)
+    ):
+        return False
+    manifest: dict[str, str] = {}
+    for row in files:
+        if not isinstance(row, Mapping) or set(row) != {"path", "sha256", "content"}:
+            return False
+        path = _project_contract_path(row["path"])
+        content, digest = row["content"], row["sha256"]
+        if path in manifest or type(content) is not str or type(digest) is not str:
+            return False
+        raw = content.encode("utf-8")
+        if digest not in {hashlib.sha256(tag + raw).hexdigest() for tag in (b"f\0", b"x\0")}:
+            return False
+        manifest[path] = digest
+    return source["truncated"] is True or _original_input_sha256(manifest) == reference.input_source_sha256
+
+
+def _original_input_sha256(value: object) -> str:
+    # Same canonical encoding as the service's original observation/snapshot.
+    return hashlib.sha256(json.dumps(
+        value, default=dict, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"),
+    ).encode("ascii")).hexdigest()
+
+
+def _authorized_original_project_observation(
+    context: TaskContext, inputs: tuple[Artifact, ...],
+) -> Artifact | None:
+    route = context.routing_decision
+    state = route.get("project_input_preparation")
+    if (
+        type(route.get("project_input_contract_version")) is not int
+        or route["project_input_contract_version"] != 1
+        or not isinstance(state, Mapping)
+        or type(state.get("schema_version")) is not int or state["schema_version"] != 1
+        or state.get("phase") != "observed"
+        or not _has_workspace_read_scope(context)
+    ):
+        return None
+    try:
+        selection = ManagedProjectInput.from_payload(route.get("project_input"))
+        reference = ProjectBaselineReference.from_payload(state.get("reference"))
+        observation = state.get("observation")
+        observation_sha = _original_input_sha256(observation)
+        if observation_sha != state.get("observation_sha256") or not isinstance(observation, Mapping):
+            return None
+        identifier = uuid5(NAMESPACE_URL, f"original-project:{context.tenant_id}:{context.run_id}:{observation_sha}")
+        artifact = next((item for item in inputs if item.id == identifier), None)
+        if artifact is None or artifact.type != "original_project_observation" or artifact.producer != "original_project_preparer":
+            return None
+        binding = observation.get("original_check_contract")
+        protected = binding.get("protected_sha256") if isinstance(binding, Mapping) else None
+        if not isinstance(protected, str) or _SHA256.fullmatch(protected) is None:
+            return None
+        validated = validated_original_observation(
+            observation, expected_source=reference.input_source_sha256, expected_contract=protected,
+        )
+        content = artifact.content
+        if (
+            artifact.content_sha256 != artifact.recompute_content_sha256()
+            or type(content.get("schema_version")) is not int or content["schema_version"] != 1
+            or content.get("observation") != validated
+            or content.get("original_source_sha256") != reference.input_source_sha256
+            or content.get("protected_sha256") != protected
+            or content.get("editable_paths") != selection.editable_paths
+            or content.get("baseline_reference", reference.to_payload()) != reference.to_payload()
+            or not _original_source_preview_matches(content.get("source_context"), reference)
+        ):
+            return None
+        return artifact
+    except (ProjectVerificationError, TypeError, ValueError):
+        return None
+
+
+def _with_downstream_sources[T](sources: tuple[T, ...], anchors: tuple[T, ...]) -> tuple[T, ...]:
+    if not anchors:
+        return sources
+    return (*anchors, *sources[-(_MAX_STEP_ARTIFACT_LINEAGE - len(anchors)):])
+
+
 def _is_mutable_workspace_read(name: str, arguments: Mapping[str, JsonValue]) -> bool:
     return name in {"workspace.read", "workspace_read"} or (name == "read_context" and "path" in arguments)
 
@@ -717,20 +852,13 @@ def _is_optional_read_context_unavailable(name: str, reason: str) -> bool:
     return name == "read_context" and reason == "workspace read denied or scoped file unavailable"
 
 
-_CORRECTABLE_WORKSPACE_PATH_FAILURES = frozenset({
-    "workspace path must be unpadded and non-blank",
-    "workspace path must not contain control characters",
-    "workspace path must use POSIX separators",
-    "workspace path must be relative",
-    "workspace path must not escape the session",
-    "workspace path must not contain hidden files",
-})
 _MAX_TOOL_ARGUMENT_CORRECTIONS_PER_STEP = 2
 
 
 def _is_correctable_tool_argument_failure(name: str, reason: str) -> bool:
     return (
-        name == "workspace.write_text" and reason in _CORRECTABLE_WORKSPACE_PATH_FAILURES
+        name == "workspace.write_text"
+        and (reason == PROTECTED_WORKSPACE_WRITE_REASON or reason in WORKSPACE_WRITE_PATH_REJECTIONS)
     ) or (
         name in {"workspace.read", "workspace_read"}
         and reason in {"workspace read denied or scoped file unavailable", "workspace reader requires path"}
@@ -754,10 +882,11 @@ def _tool_argument_rejection_result(
             "message": "workspace read denied or scoped file unavailable",
             "tool_name": tool_call.name,
         }
+    protected = reason == PROTECTED_WORKSPACE_WRITE_REASON
     return {
         "status": "rejected",
-        "error_code": "invalid_workspace_path",
-        "message": reason,
+        "error_code": "protected_project_path" if protected else "invalid_workspace_path",
+        "message": PROTECTED_WORKSPACE_WRITE_MESSAGE if protected else reason,
         "tool_name": tool_call.name,
         "rejected_arguments": _workspace_write_evidence_arguments(tool_call.arguments),
     }
@@ -1551,6 +1680,55 @@ def _artifact_prompt_payload(
     if notice is not None:
         payload["source_preview"] = notice
     return payload
+
+
+def _original_project_prompt_payload(artifact: Artifact) -> dict[str, object]:
+    content = artifact.content
+    observation = cast(Mapping[str, JsonValue], content["observation"])
+    verification = cast(Mapping[str, JsonValue], observation["verification"])
+    checks: list[dict[str, JsonValue]] = []
+    for check in cast(tuple[Mapping[str, JsonValue], ...], verification["checks"]):
+        check_summary = {"phase": check["phase"], "status": check["status"]}
+        diagnostic = check.get("execution_diagnostic")
+        if isinstance(diagnostic, Mapping):
+            check_summary.update(exit_code=diagnostic["exit_code"], timed_out=diagnostic["timed_out"])
+        checks.append(check_summary)
+    summary = {
+        "status": observation["status"],
+        "verification": {
+            "source_sha256": verification["source_sha256"], "runtime": verification["runtime"], "checks": checks,
+        },
+    }
+    if "execution_diagnostic" in observation:
+        # The native decoder already bounded and sanitized the failing phase's streams.
+        # Preserve those streams and the metadata describing the exact displayed diagnostic.
+        summary["execution_diagnostic"] = observation["execution_diagnostic"]
+
+    source = cast(Mapping[str, JsonValue], content["source_context"])
+    preview: list[dict[str, str]] = []
+    remaining = _MAX_SOURCE_ARTIFACT_TEXT_BYTES
+    for row in cast(tuple[Mapping[str, str], ...], source["files"])[:8]:
+        shown = {**row, "content": _truncate_prompt_text(row["content"], max_bytes=2048)}
+        remaining -= len(json.dumps(shown, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        if remaining < 0:
+            break
+        preview.append(shown)
+    editable = cast(tuple[str, ...], content["editable_paths"])
+    projected, notice = project_source_preview(artifact, {
+        "schema_version": content["schema_version"],
+        "original_source_sha256": content["original_source_sha256"],
+        "protected_sha256": content["protected_sha256"],
+        "editable_paths": editable[:8],
+        "editable_paths_truncated": len(editable) > 8,
+        "observation": summary,
+        "source_context": {**source, "files": preview, "included_count": len(preview)},
+        "summary": (
+            "This is the recorded native install/build/test attempt on the original workspace before repair. "
+            "Use its diagnostic for the first failure. Read current source as needed, change only approved "
+            "editable paths, and call project.verify on the repaired candidate."
+        ),
+    })
+    return {**artifact.to_payload(), "content": _mutable_json(projected), "source_preview": notice}
 
 
 def _artifact_final_synthesis_payload(
@@ -4056,7 +4234,10 @@ class _RunToken:
 @dataclass(slots=True)
 class _RunState:
     token: _RunToken
+    downstream_attachment_reference: Artifact | None = None
+    downstream_original_observation: Artifact | None = None
     workspace_delivery_continuation: bool = True
+    engineering_bundle_finalization: bool = True
     workspace_meaningful_progress: bool = True
     workspace_feedback_retention: bool = True
     workspace_context_refresh: bool = True
@@ -4429,6 +4610,7 @@ class CrewDispatchRuntime:
                 state.workspace_delivery_continuation = cast(
                     bool, restored.state.get("workspace_delivery_continuation", False),
                 )
+                state.engineering_bundle_finalization = restored.state.get("engineering_bundle_finalization") is True
                 state.workspace_meaningful_progress = cast(
                     bool, restored.state.get("workspace_meaningful_progress", False),
                 )
@@ -4569,6 +4751,13 @@ class CrewDispatchRuntime:
                 }))
                 rebind_token_budget(context, hydrated_context)
                 context = hydrated_context
+                # Markerless checkpoints retain their original downstream request shape.
+                attachment_ref = restored.state.get("downstream_attachment_ref")
+                if isinstance(attachment_ref, str):
+                    state.downstream_attachment_reference = restored_artifacts[attachment_ref]
+                original_ref = restored.state.get("downstream_original_ref")
+                if isinstance(original_ref, str):
+                    state.downstream_original_observation = restored_artifacts[original_ref]
                 input_snapshot_ready = True
                 # Keep the validated receipt boundary saveable if compact replay fails early.
                 if any(
@@ -4662,6 +4851,13 @@ class CrewDispatchRuntime:
                         raise asyncio.CancelledError
                     artifact_registry[str(artifact.id)] = artifact
                     state.pending_artifact_writes.pop(write_id, None)
+                if any(_reads_downstream_workspace_inputs(step) for step in plan.steps):
+                    state.downstream_attachment_reference = _authorized_run_attachment_reference(
+                        context, context.artifacts,
+                    )
+                    state.downstream_original_observation = _authorized_original_project_observation(
+                        context, context.artifacts,
+                    )
                 input_snapshot_ready = True
             initial_artifacts = context.artifacts
             steps = {step.id: step for step in plan.steps}
@@ -5065,6 +5261,11 @@ class CrewDispatchRuntime:
                     async with limit:
                         dependencies = tuple(completed[item] for item in step.depends_on)
                         sources = dependencies or initial_artifacts
+                        if _reads_downstream_workspace_inputs(step):
+                            anchors = tuple(artifact for artifact in (
+                                state.downstream_attachment_reference, state.downstream_original_observation,
+                            ) if artifact is not None)
+                            sources = _with_downstream_sources(dependencies, anchors)
                         return await self._execute_step(
                             context,
                             plan,
@@ -5900,9 +6101,16 @@ class CrewDispatchRuntime:
             max_output_tokens=min(agent.max_output_tokens, step.token_budget),
             source_count=len(sources),
         )
+        reads_workspace = _reads_downstream_workspace_inputs(step)
+        attachment_reference = run_state.downstream_attachment_reference if reads_workspace else None
+        original_observation = run_state.downstream_original_observation if reads_workspace else None
         source_payload = [
             (
-                _artifact_review_packet_payload(
+                _original_project_prompt_payload(artifact)
+                if artifact is original_observation
+                else _artifact_prompt_payload(artifact)
+                if artifact is attachment_reference
+                else _artifact_review_packet_payload(
                     artifact,
                     max_preview_bytes=_COMPACT_RETRY_SOURCE_PREVIEW_BYTES,
                 )
@@ -5930,6 +6138,12 @@ class CrewDispatchRuntime:
             "task": step.task,
             "untrusted_source_artifacts": source_payload,
         }
+        if original_observation is not None and "workspace.write_text" in step.tools:
+            user["existing_project_instruction"] = (
+                "The project files already exist in this workspace. Preserve all paths outside the original "
+                "observation's editable_paths. Use the recorded native failure to repair the existing files, "
+                "then verify and deliver the repaired project. Do not recreate configuration, tests, or lockfiles."
+            )
         delivery_report = (run_state.engineering_dispatch_report_version == 1
                            and _delivery_report.selected(context, self._plan, step))
         if delivery_report:
@@ -8252,8 +8466,18 @@ class CrewDispatchRuntime:
                 > _MAX_CHECKPOINT_ARTIFACTS - (_MAX_TOOL_CALLS_PER_RESPONSE + 1)
             ):
                 force_result_synthesis = True
+            verified_bundle_finalization = (
+                run_state.engineering_bundle_finalization and step.engineering_delivery_contract_version == 1
+                and engineering_delivery_ready(
+                    step_id=step.id, actor=step.agent, attempt=model_attempt, round_index=_round,
+                    states=tool_ledger.states, artifacts=tool_ledger.artifacts,
+                    context=context, require_write=step.engineering_action_version != 1,
+                )
+            )
+            if verified_bundle_finalization:
+                force_result_synthesis = True
             required_action = None
-            if step.engineering_action_version == 1:
+            if step.engineering_action_version == 1 and not verified_bundle_finalization:
                 # A bound pre-capture rejection is not an execution outcome. Keep it
                 # in the durable ledger and delivery gates, not milestone selection.
                 action_states = {
@@ -8370,6 +8594,13 @@ class CrewDispatchRuntime:
                     + " capability next, with its declared arguments. This is an actual project "
                     "prerequisite, not a request to describe shell commands or claim checks passed. "
                     "Permissions, approvals and execution budgets remain unchanged."
+                )))
+            if verified_bundle_finalization:
+                request_messages.append(ModelMessage("system", (
+                    "ENGINEERING_DELIVERY_FINALIZATION: The current source was verified and its final ZIP "
+                    "is already attached. Finish this step using the recorded actions, checks and attachment. "
+                    "Give a natural-language summary unless a structured handoff is required. "
+                    "Do not request more tools, reverify, repackage, or invent an attachment."
                 )))
             request = ModelRequest(
                 logical_model=logical_model,
@@ -8565,7 +8796,7 @@ class CrewDispatchRuntime:
                 _fail("model did not request the required engineering capability")
             if not response.tool_calls:
                 if step.engineering_delivery_contract_version == 1:
-                    delivered = engineering_delivery_ready(
+                    delivered = verified_bundle_finalization or engineering_delivery_ready(
                         step_id=step.id, actor=step.agent, attempt=model_attempt,
                         round_index=_round, states=tool_ledger.states, artifacts=tool_ledger.artifacts,
                         context=context,
@@ -8674,6 +8905,8 @@ class CrewDispatchRuntime:
                     completion = _reconcile_final_attachment_completion(completion, evidence)
                 return completion
             completion_proposed = False
+            if verified_bundle_finalization:
+                _fail("model requested a capability during verified delivery finalization")
             if force_result_synthesis:
                 round_limit_completion = _project_scale_tool_round_limit_structured_completion(
                     step,
@@ -9033,9 +9266,14 @@ class CrewDispatchRuntime:
                     evidence.append(artifact)
                     if (
                         artifact.source_ids == (str(trigger_model_artifact.id),)
-                        and (workspace_continuation or is_workspace_read_negative_artifact(artifact))
+                        and (
+                            workspace_continuation
+                            or _is_mutable_workspace_read(tool_call.name, tool_call.arguments)
+                            or is_workspace_read_negative_artifact(artifact)
+                        )
                     ):
-                        # Exact negative replay preserves tool mode, never progress credit.
+                        # A read restored in its original slot keeps the original tool mode.
+                        # Negative reads still earn no progress credit.
                         record_round_progress(artifact, replayed=True)
                     else:
                         reused_semantic_results += 1
@@ -11108,11 +11346,18 @@ class CrewDispatchRuntime:
             mode=self.mode,
             state={
                 "plan_digest": plan.digest,
+                **({"downstream_attachment_ref": str(run_state.downstream_attachment_reference.id)}
+                   if run_state.downstream_attachment_reference is not None else {}),
+                **({"downstream_original_ref": str(run_state.downstream_original_observation.id)}
+                   if run_state.downstream_original_observation is not None else {}),
                 **({_delivery_report.POLICY: 1}
                    if run_state.engineering_dispatch_report_version == 1 else {}),
                 **({_delivery_report.REVISION_POLICY: 1}
                    if run_state.engineering_dispatch_report_revision_version == 1 else {}),
                 "workspace_delivery_continuation": run_state.workspace_delivery_continuation,
+                **({"engineering_bundle_finalization": True}
+                   if run_state.engineering_bundle_finalization
+                   and any(step.engineering_delivery_contract_version == 1 for step in plan.steps) else {}),
                 **({"context_window_compaction_version": run_state.context_window_compaction_version}
                    if run_state.context_window_compaction_version in {1, 2} else {}),
                 **({"native_tool_continuation": True} if run_state.native_tool_continuation else {}),
@@ -11241,6 +11486,9 @@ class CrewDispatchRuntime:
             "audit_overflow",
         }
         optional_state_keys = {
+            "downstream_attachment_ref",
+            "downstream_original_ref",
+            "engineering_bundle_finalization",
             _delivery_report.POLICY,
             _delivery_report.REVISION_POLICY,
             "context_window_compaction_version",
@@ -11304,6 +11552,11 @@ class CrewDispatchRuntime:
         timeout_progress_units = state.get("timeout_progress_units")
         if (
             type(state.get("native_tool_continuation", False)) is not bool
+            or ("engineering_bundle_finalization" in state and (
+                state["engineering_bundle_finalization"] is not True
+                or checkpoint.runtime_version != _RUNTIME_VERSION
+                or not any(step.engineering_delivery_contract_version == 1 for step in plan.steps)
+            ))
             or ("context_window_compaction_version" in state and (
                 type(state["context_window_compaction_version"]) is not int
                 or state["context_window_compaction_version"] not in {1, 2}
@@ -11465,6 +11718,14 @@ class CrewDispatchRuntime:
             ):
                 _fail("runtime checkpoint input snapshot is invalid")
             input_ids.add(reference["id"])
+        for key in ("downstream_attachment_ref", "downstream_original_ref"):
+            if key in state and (
+                checkpoint.runtime_version != _RUNTIME_VERSION
+                or type(state[key]) is not str
+                or state[key] not in input_ids
+                or not any(_reads_downstream_workspace_inputs(step) for step in plan.steps)
+            ):
+                _fail("runtime checkpoint input snapshot is invalid")
         if (
             set(usage) != {"tokens", "cost_usd"}
             or type(usage["tokens"]) is not int
@@ -12427,10 +12688,20 @@ class CrewDispatchRuntime:
         post_tool_finalization_growth_version: int = 0,
         native_tool_continuation: bool = False,
         allow_report_revisions: bool = False,
+        downstream_attachment_ref: str | None = None,
+        downstream_original_ref: str | None = None,
     ) -> None:
         by_id = {str(artifact.id): artifact for artifact in artifacts}
         if len(by_id) != len(artifacts):
             _fail("runtime checkpoint artifact graph is invalid")
+        for identifier, validate in (
+            (downstream_attachment_ref, _authorized_run_attachment_reference),
+            (downstream_original_ref, _authorized_original_project_observation),
+        ):
+            if identifier is not None:
+                anchor = validate(context, tuple(by_id[item] for item in input_ids))
+                if anchor is None or str(anchor.id) != identifier:
+                    _fail("runtime checkpoint input snapshot is invalid")
         steps_by_id = {step.id: step for step in plan.steps}
         agents_by_id = {agent.id: agent for agent in plan.agents}
         for key, state in model_ledger.states.items():
@@ -12675,10 +12946,15 @@ class CrewDispatchRuntime:
                 if step.depends_on
                 else external_ids
             )
+            anchors = tuple(identifier for identifier in (downstream_attachment_ref, downstream_original_ref)
+                            if identifier is not None) if _reads_downstream_workspace_inputs(step) else ()
+            base_ids = _with_downstream_sources(base_ids, anchors)
             retry_count = retries.get(step.id, 0)
             feedback_id: str | None = None
             for attempt in range(retry_count + 1):
                 input_ids = (*base_ids, *((feedback_id,) if feedback_id is not None else ()))
+                if anchors:
+                    input_ids = _lineage_window_ids(input_ids, anchor_count=len(base_ids))
                 step_calls = step_model_calls(step, attempt, input_ids)
                 evidence_ids: list[str] = []
                 last_model: Artifact | None = None
@@ -13219,6 +13495,8 @@ class CrewDispatchRuntime:
                 int, checkpoint.state.get("post_tool_finalization_growth_version", 0),
             ),
             native_tool_continuation=checkpoint.state.get("native_tool_continuation") is True,
+            downstream_attachment_ref=cast(str | None, checkpoint.state.get("downstream_attachment_ref")),
+            downstream_original_ref=cast(str | None, checkpoint.state.get("downstream_original_ref")),
         )
         if run_state.workspace_meaningful_progress and checkpoint.state.get("workspace_meaningful_progress") is True:
             derived_progress = _workspace_progress_units(
@@ -13298,6 +13576,8 @@ class CrewDispatchRuntime:
             post_tool_finalization_growth_version=cast(int, checkpoint.state.get("post_tool_finalization_growth_version", 0)),
             native_tool_continuation=checkpoint.state.get("native_tool_continuation") is True,
             allow_report_revisions=checkpoint.state.get(_delivery_report.REVISION_POLICY) == 1,
+            downstream_attachment_ref=cast(str | None, checkpoint.state.get("downstream_attachment_ref")),
+            downstream_original_ref=cast(str | None, checkpoint.state.get("downstream_original_ref")),
         )
         if not require_completed:
             return

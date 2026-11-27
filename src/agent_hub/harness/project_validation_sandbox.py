@@ -115,6 +115,15 @@ Module._load = function(request, parent, isMain) {
   };
   return guarded;
 };
+if (process.env.AGENT_HUB_CONTRACT_CAPTURE_LOCK === '1') {
+  // npm writes the project lock beside package.json. Keep its writable cwd
+  // inside the already-owned build mount, with a link to the sealed manifest.
+  const stage = path.resolve('build', '.agent-hub-npm-install');
+  fs.mkdirSync(stage, {mode: 0o700});
+  fs.symlinkSync('../../package.json', path.join(stage, 'package.json'));
+  fs.mkdirSync(path.join(stage, 'node_modules'), {mode: 0o700});
+  process.chdir(stage);
+}
 process.argv = [process.execPath, cli, ...process.argv.slice(2)];
 require(cli);
 """
@@ -226,20 +235,27 @@ def generated_command(
 
 
 def generated_contract_install_command(
-    *, cwd: Path, config: Mapping[str, str], has_lock: bool,
+    *, cwd: Path, config: Mapping[str, str], has_lock: bool, capture_lock: bool = False,
 ) -> list[str]:
     """Trusted readonly-source recipe; only an owned empty dependency mount is reusable."""
-    if type(has_lock) is not bool:
+    if type(has_lock) is not bool or type(capture_lock) is not bool or has_lock and capture_lock:
         raise ValueError('contract installation requires an explicit lock observation')
     binary = '/opt/validator/node/bin/npm' if _NODE_HOME.is_dir() else '/usr/bin/npm'
     node = '/opt/validator/node/bin/node' if _NODE_HOME.is_dir() else '/usr/bin/node'
-    args = ('ci', '--ignore-scripts', '--no-audit', '--no-fund') if has_lock else (
-        'install', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=false',
-    )
+    flags = ('--ignore-scripts', '--no-audit', '--no-fund')
+    if has_lock:
+        args = ('ci', *flags)
+    elif capture_lock:
+        args = ('install', *flags, '--package-lock=true', '--lockfile-version=3')
+    else:
+        args = ('install', *flags, '--package-lock=false')
     command = sandbox_command((node, '-e', _INSTALL_GUARD, binary, *args), cwd=cwd,
                               shared_network=True, config=config)
     separator = command.index('--')
-    command[separator:separator] = ['--setenv', 'AGENT_HUB_CONTRACT_EMPTY_NODE_MODULES', '1']
+    environment = ['--setenv', 'AGENT_HUB_CONTRACT_EMPTY_NODE_MODULES', '1']
+    if capture_lock:
+        environment.extend(('--setenv', 'AGENT_HUB_CONTRACT_CAPTURE_LOCK', '1'))
+    command[separator:separator] = environment
     return command
 
 

@@ -297,13 +297,19 @@ def _native_io_path(path: Path, *, recursive: bool = False) -> Path:
 
 
 def _timestamped_generated_filename(filename: str) -> str:
+    template = '{utc_timestamp}'
     suffix = ".tar.gz" if filename.lower().endswith(".tar.gz") else Path(filename).suffix
     suffix = filename[-len(suffix):]
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    ending = f"_{stamp}{suffix}"
+    stem = filename[:-len(suffix)]
+    now = datetime.now(UTC)
+    if suffix.lower() == '.zip' and stem.endswith(template) and stem.count(template) == 1:
+        stem = stem.removesuffix(template)
+        ending = now.strftime('%Y%m%dT%H%M%SZ') + suffix
+    else:
+        ending = now.strftime('_%Y%m%dT%H%M%S%fZ') + suffix
     # Reserve space for the trusted timestamp within portable filesystem limits.
-    stem = filename[:-len(suffix)].encode("utf-8")[:255 - len(ending.encode("utf-8"))]
-    return safe_generated_filename(f"{stem.decode('utf-8', errors='ignore')}{ending}")
+    prefix = stem.encode("utf-8")[:255 - len(ending.encode("utf-8"))]
+    return safe_generated_filename(f"{prefix.decode('utf-8', errors='ignore')}{ending}")
 
 
 def _sha256_file(path: Path) -> str:

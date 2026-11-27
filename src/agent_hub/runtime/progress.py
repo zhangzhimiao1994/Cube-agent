@@ -98,12 +98,17 @@ def artifact_progress_key(artifact: Artifact) -> str | None:
     if artifact.type in {"model_attempt", "model_response"}:
         return None
     if artifact.type == "tool_result":
-        if not isinstance(artifact.content.get("result"), Mapping):
+        result = artifact.content.get("result")
+        if not isinstance(result, Mapping):
             return None
         name = artifact.content.get("tool_name")
+        if name == "project.inspect":
+            from agent_hub.capabilities.project_inspection import is_python_catalog_query_feedback
+
+            if is_python_catalog_query_feedback(result):
+                return None
         if isinstance(name, str) and (name.startswith("workspace.") or name in {"workspace_read", "read_context"}):
-            return workspace_progress_key(name, str(artifact.content.get("arguments_sha256", "")),
-                                          artifact.content.get("result"))
+            return workspace_progress_key(name, str(artifact.content.get("arguments_sha256", "")), result)
     return "artifact:" + str(artifact.id)
 
 

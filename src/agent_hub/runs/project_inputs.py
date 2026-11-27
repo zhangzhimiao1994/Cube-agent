@@ -25,7 +25,10 @@ from agent_hub.capabilities.project_baselines import (
 )
 from agent_hub.capabilities.project_contracts import ManagedProjectInput
 from agent_hub.capabilities.project_verification import (
+    PROJECT_VERIFY_RESOURCE,
     ProjectVerificationService,
+    has_exact_project_install_approval,
+    original_project_admission_key,
     validated_original_observation,
 )
 from agent_hub.capabilities.python_project_inputs import PythonProjectInputs
@@ -36,6 +39,7 @@ from agent_hub.capabilities.python_project_service import (
     python_recipe_marker,
 )
 from agent_hub.capabilities.scoped_read import _read_no_links, authorized_workspace_scope
+from agent_hub.capabilities.types import CapabilityRequest
 from agent_hub.domain.runs import RunStatus
 from agent_hub.harness.tool_gateway import HarnessToolGateway
 from agent_hub.harness.types import HarnessToolCallRequest
@@ -513,10 +517,11 @@ class OriginalProjectPreparer:
 
         if state['phase'] == 'captured':
             offline_review = None
+            install_request = None
             request = HarnessToolCallRequest(
                 run_id=context.run_id, actor='main_agent', tool_name='project.verify', arguments={},
                 approval_required=False, sandbox='workspace_write',
-                idempotency_key='original-project-admission-' + context.run_id.hex,
+                idempotency_key=original_project_admission_key(context.run_id),
             )
             if python_inputs is not None:
                 # This is the concrete, once-only original observation, not
@@ -543,19 +548,32 @@ class OriginalProjectPreparer:
                         )
                         if await review.eligible():
                             offline_review = review
-                if offline_review is None:
-                    decision = await policy.invoke(install_request, role=context.actor_role)
-                    if type(decision) is not CapabilityResult or decision.run_id != context.run_id:
-                        raise RuntimeError('original project preparation authorization required or denied')
-                    if (decision.status is CapabilityStatus.WAITING_APPROVAL
-                            and isinstance(decision.approval_id, str)):
-                        raise OriginalProjectApprovalPending(decision.approval_id, state)
+            elif 'network.read' not in cast(tuple[str, ...], route['requested_permissions']):
+                # Unlike static discovery, this action can install npm packages.
+                install_request = CapabilityRequest(
+                    tenant_id=context.tenant_id, user_id=context.actor_id, agent_id=request.actor,
+                    capability='command', operation='run', resource=PROJECT_VERIFY_RESOURCE,
+                    arguments={}, run_id=context.run_id, idempotency_key=request.idempotency_key,
+                )
+            if install_request is not None and offline_review is None:
+                policy = self.authorizer._policy_gateway
+                if policy is None:
+                    raise RuntimeError('original project preparation authorization required or denied')
+                decision = await policy.invoke(install_request, role=context.actor_role)
+                if type(decision) is not CapabilityResult or decision.run_id != context.run_id:
+                    raise RuntimeError('original project preparation authorization required or denied')
+                if decision.status is CapabilityStatus.WAITING_APPROVAL and isinstance(decision.approval_id, str):
+                    raise OriginalProjectApprovalPending(decision.approval_id, state)
+                if decision.status is not CapabilityStatus.ALLOWED:
+                    raise RuntimeError('original project preparation authorization required or denied')
+                if python_inputs is None:
+                    approved = await has_exact_project_install_approval(self.repository, install_request)
+                else:
                     install_scope = capability_approval_scope(install_request)
-                    if (decision.status is not CapabilityStatus.ALLOWED
-                            or not isinstance(install_scope, str)
-                            or await self.repository.is_capability_approval_scope_approved(
-                                context.tenant_id, context.run_id, install_scope) is not True):
-                        raise RuntimeError('original project preparation authorization required or denied')
+                    approved = isinstance(install_scope, str) and await self.repository.is_capability_approval_scope_approved(
+                        context.tenant_id, context.run_id, install_scope) is True
+                if not approved:
+                    raise RuntimeError('original project preparation authorization required or denied')
             allowed = await self.authorizer.authorize(
                 context.tenant_id, request, user_id=context.actor_id, role=context.actor_role,
             )

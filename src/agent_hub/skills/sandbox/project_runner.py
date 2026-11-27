@@ -7,6 +7,7 @@ Only the existing trusted harness constructs commands with network authority.
 from __future__ import annotations
 
 import argparse
+import base64
 import builtins
 import errno
 import hashlib
@@ -29,12 +30,14 @@ from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
 _STREAM_LIMIT = 8192
-_REPORT_LIMIT = 65536
+_REPORT_LIMIT = 262144  # Keep within the project broker's default stdout budget.
 _NODE_HOME = Path("/opt/agent-hub/node")
 _BWRAP = Path("/usr/bin/bwrap")
 _INSTALL = ("npm", "install", "--ignore-scripts", "--no-audit", "--no-fund")
 _PHASES = ("install", "build", "test")
 _LOCKS = ("npm-shrinkwrap.json", "package-lock.json")
+_NPM_LOCK_STAGE = ".agent-hub-npm-install"
+_NPM_LOCK_LIMIT = 128 * 1024
 _CONTRACT_LIMIT = 4 * 1024 * 1024
 _CONTRACT_OUTPUTS = ("node_modules", "dist", "build")
 
@@ -376,6 +379,21 @@ def _file_identity(info: os.stat_result) -> tuple[int, ...]:
     return base if sys.platform == "win32" else (*base, info.st_ctime_ns)
 
 
+def _strict_json(raw: bytes) -> Any:
+    def strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> NoReturn:
+        raise ValueError
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=strict_object, parse_constant=reject_constant)
+
+
 def _read_check_contract(path: Path, expected_sha256: str, deadline: float) -> dict[str, Any]:
     """Bind broker-owned JSON to the shared canonical contract digest."""
     try:
@@ -415,21 +433,7 @@ def _read_check_contract(path: Path, expected_sha256: str, deadline: float) -> d
         _safe_directory(path.parent)
         if any(_file_identity(parent.lstat())[:3] != identity for parent, identity in ancestors.items()):
             raise ValueError
-        raw = b"".join(chunks)
-
-        def strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            result: dict[str, Any] = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError
-                result[key] = value
-            return result
-
-        def reject_constant(value: str) -> NoReturn:
-            raise ValueError
-
-        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=strict_object,
-                             parse_constant=reject_constant)
+        payload = _strict_json(b"".join(chunks))
         source = Path(__file__).resolve().parents[2] / "capabilities/project_contracts.py"
         contract = runpy.run_path(str(source))["ProjectCheckContract"].from_payload(payload)
         if contract.protected_sha256 != expected_sha256:
@@ -554,6 +558,7 @@ def _backend_reason(sandbox: Mapping[str, Any]) -> str | None:
 
 def _phase_command(
     sandbox: Mapping[str, Any], phase: str, work_root: Path, *, original_contract: bool = False,
+    capture_lock: bool = False,
 ) -> list[str]:
     if phase not in _PHASES:
         raise InfrastructureError("invalid_phase")
@@ -561,7 +566,8 @@ def _phase_command(
     result: list[str]
     if original_contract and phase == 'install':
         result = sandbox['generated_contract_install_command'](cwd=work_root, config={},
-            has_lock=any((work_root / filename).is_file() for filename in _LOCKS))
+            has_lock=any((work_root / filename).is_file() for filename in _LOCKS),
+            capture_lock=capture_lock)
     else:
         result = sandbox["generated_command"](command, cwd=work_root, config={})
     if phase == "install":
@@ -703,6 +709,54 @@ def _locks(work_root: Path, deadline: float) -> dict[str, bytes]:
     }
 
 
+def _finish_npm_lock(work_root: Path, manifest: Mapping[str, Any], deadline: float) -> dict[str, Any]:
+    """Seal the trusted npm output and remove its staging tree before project code runs."""
+    stage = work_root / "build" / _NPM_LOCK_STAGE
+    lock = stage / "package-lock.json"
+    staged_manifest = stage / "package.json"
+    staged_modules = stage / "node_modules"
+    modules = work_root / "node_modules"
+    try:
+        _remaining(deadline)
+        _safe_directory(staged_modules)
+        _safe_directory(modules)
+        if ({entry.name for entry in stage.iterdir()} != {"package.json", "package-lock.json", "node_modules"}
+                or staged_manifest.readlink().as_posix() != "../../package.json"):
+            raise ValueError
+        before = lock.lstat()
+        if (_is_link(before) or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or not 0 < before.st_size <= _NPM_LOCK_LIMIT):
+            raise ValueError
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+        with os.fdopen(os.open(lock, flags), "rb") as stream:
+            identity = _file_identity(before)
+            if _file_identity(os.fstat(stream.fileno())) != identity:
+                raise ValueError
+            raw = stream.read(_NPM_LOCK_LIMIT + 1)
+            if (len(raw) != before.st_size or _file_identity(os.fstat(stream.fileno())) != identity
+                    or _file_identity(lock.lstat()) != identity):
+                raise ValueError
+        body = _strict_json(raw)
+        if not isinstance(body, dict) or type(body.get("lockfileVersion")) is not int or body["lockfileVersion"] != 3:
+            raise ValueError
+        packages = body.get("packages")
+        root = packages.get("") if isinstance(packages, dict) else None
+        if not isinstance(root, dict) or any(key in manifest and root.get(key) != manifest[key]
+                                            for key in ("name", "version")):
+            raise ValueError
+        _remaining(deadline)
+        modules.rmdir()  # Only the empty mount created by _prepare_contract_work is replaceable.
+        staged_modules.rename(modules)
+        staged_manifest.unlink()
+        lock.unlink()
+        stage.rmdir()
+        return {"schema_version": 1, "sha256": hashlib.sha256(raw).hexdigest(),
+                "data_base64": base64.b64encode(raw).decode("ascii")}
+    except (OSError, ValueError, RecursionError):
+        raise Blocked("project_contract_mounts_rejected") from None
+
+
 def run_project(
     input_root: Path,
     work_root: Path,
@@ -722,6 +776,7 @@ def run_project(
     deadline = time.monotonic() + timeout
     command_deadline = deadline - min(1.0, timeout / 10)
     owned_work = False
+    npm_lock: dict[str, Any] | None = None
     try:
         contract_payload = None
         contract: _ContractExecution | None = None
@@ -766,7 +821,7 @@ def run_project(
             assert contract is not None
             generated = _read_generated_acceptance(work_root, generated_manifest_sha256,
                                                     contract, command_deadline)
-        _manifest(work_root, command_deadline)
+        manifest = _manifest(work_root, command_deadline)
         sandbox = _load_sandbox()
         reason = _backend_reason(sandbox)
         if reason:
@@ -778,6 +833,10 @@ def run_project(
         if not install_allowed:
             raise Blocked("install_authorization_required")
         original_locks = _locks(work_root, command_deadline)
+        # The broker requires an original observation to match the baseline digest.
+        # Restrict the new output to changed candidates under an original contract.
+        capture_lock = (contract is not None and generated is None and not original_locks
+                        and report["source_sha256"] != contract.payload["input_source_sha256"])
         for check in report["checks"]:
             _remaining(command_deadline)
             phase = check["phase"]
@@ -787,8 +846,8 @@ def run_project(
                         generated.test_files, generated.test_ids)
                     command = sandbox["generated_command"](inner, cwd=work_root, config={})
                 else:
-                    command = _phase_command(sandbox, phase, work_root, original_contract=True) if contract is not None else (
-                        _phase_command(sandbox, phase, work_root)
+                    command = _phase_command(
+                        sandbox, phase, work_root, original_contract=contract is not None, capture_lock=capture_lock,
                     )
                 if contract is None:
                     result = _run_bounded(command, cwd=work_root, deadline=command_deadline)
@@ -818,6 +877,8 @@ def run_project(
                     report["reason"] = "phase_deadline_exceeded"
                 break
             if phase == "install":
+                if capture_lock:
+                    npm_lock = _finish_npm_lock(work_root, manifest, command_deadline)
                 for name, digest in original_locks.items():
                     try:
                         current = _read_regular(work_root / name, command_deadline)
@@ -847,6 +908,8 @@ def run_project(
                     report.update(status="blocked", reason="cleanup_deadline_exceeded")
             except OSError:
                 raise InfrastructureError("workspace_cleanup_failed") from None
+    if report["status"] == "passed" and npm_lock is not None:
+        report["npm_lockfile"] = npm_lock
     return report
 
 

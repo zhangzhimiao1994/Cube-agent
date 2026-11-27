@@ -14,8 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 from uuid import UUID, uuid4
 
-from agent_hub.capabilities.approvals import capability_approval_scope
+from agent_hub.auth.models import Role
+from agent_hub.capabilities.approvals import (
+    capability_approval_scope,
+    fingerprint_capability_request,
+)
 from agent_hub.capabilities.execution_diagnostics import ExecutionDiagnostic
+from agent_hub.capabilities.node_lockfile import NodeLockfile
 from agent_hub.capabilities.project_prerequisites import (
     ProjectPrerequisiteObservation,
     validate_project_prerequisite_report,
@@ -51,6 +56,16 @@ if TYPE_CHECKING:
 
 PROJECT_VERIFY_TOOL = "project.verify"
 PROJECT_VERIFY_RESOURCE = "workspace/current/project-verification"
+
+
+def original_project_admission_key(run_id: UUID) -> str:
+    return 'original-project-admission-' + run_id.hex
+
+
+async def has_exact_project_install_approval(repository: object, request: CapabilityRequest) -> bool:
+    checker = getattr(repository, 'is_capability_approval_approved', None)
+    return callable(checker) and await checker(request.tenant_id, request.run_id,
+        fingerprint_capability_request(request), tool_origin=request.tool_origin) is True
 _SHA = re.compile(r"[a-f0-9]{64}")
 
 
@@ -305,6 +320,7 @@ class _GeneratedReceipt:
     context: GeneratedProjectContext
     source_sha256: str
     actor: str
+    action_key: str
 
 
 class ProjectVerificationService:
@@ -322,6 +338,7 @@ class ProjectVerificationService:
         self.executor = executor
         self.generated_file_store = generated_file_store
         self._pending_python_products: dict[tuple[UUID, UUID], Mapping[str, JsonValue]] = {}
+        self._node_lockfiles: dict[tuple[UUID, UUID], NodeLockfile] = {}
         self._receipts: dict[tuple[UUID, UUID], tuple[ProjectInvocation, str]] = {}
         self._original_receipts: dict[tuple[UUID, UUID], Mapping[str, JsonValue]] = {}
         self._python = PythonProjectService(self, python_executor)
@@ -336,7 +353,7 @@ class ProjectVerificationService:
     def _clear_receipts(self, tenant_id: UUID, run_id: UUID) -> None:
         key = (tenant_id, run_id)
         for receipts in (self._receipts, self._original_receipts, self._python.receipts,
-                         self._generated_receipts, self._python_generated.receipts):
+                         self._generated_receipts, self._python_generated.receipts, self._node_lockfiles):
             receipts.pop(key, None)
         self._python.environments.pop(key, None)
         if self._durable is not None:
@@ -527,7 +544,7 @@ class ProjectVerificationService:
                     or native_binding != binding):
                 raise ProjectVerificationError('original project contract execution is not confirmed')
             try:
-                receipt = _validate_report(result.stdout, expected_source=before)
+                receipt = _validate_report(result.stdout, expected_source=before, expected_contract_binding=binding)
             except ProjectVerificationError as error:
                 if not original or error.project_failure is None or error.diagnostic is None:
                     raise
@@ -535,6 +552,13 @@ class ProjectVerificationService:
                         'verification': error.project_failure.to_payload(),
                         'execution_diagnostic': error.diagnostic.to_payload(),
                         'original_check_contract': binding}
+            if 'npm_lockfile' in report:
+                if (original or stored.generated_metadata is not None
+                        or {'package-lock.json', 'npm-shrinkwrap.json'} & files.keys()):
+                    raise ProjectVerificationError('verified npm lockfile is invalid')
+                self._node_lockfiles[(invocation.tenant_id, invocation.run_id)] = NodeLockfile.from_payload(
+                    report['npm_lockfile'],
+                )
             return {'schema_version': 1, 'status': 'passed', 'verification': receipt,
                     'original_check_contract': binding,
                     **({'generated_test_execution': report['generated_test_execution']}
@@ -558,7 +582,8 @@ class ProjectVerificationService:
                 execution_id=execution_id, timeout_seconds=timeout_seconds, offline_review=offline_review)
         if offline_review is not None:
             raise ProjectVerificationError('python_project_install_approval_required')
-        invocation = await self._invocation(tenant_id, run_id, actor)
+        invocation = await self._invocation(tenant_id, run_id, actor,
+            action_key=original_project_admission_key(run_id))
         invocation = invocation.model_copy(update={
             'execution_id': execution_id,
             'timeout_seconds': min(invocation.timeout_seconds, max(1, math.ceil(timeout_seconds))),
@@ -569,7 +594,7 @@ class ProjectVerificationService:
         return await self._run_original_contract(invocation, stored.stored, original=True)
 
     async def _invocation(
-        self, tenant_id: UUID, run_id: UUID, actor: str,
+        self, tenant_id: UUID, run_id: UUID, actor: str, *, action_key: str = '',
     ) -> ProjectInvocation:
         from agent_hub.skills.sandbox.project import ProjectInvocation
 
@@ -596,15 +621,21 @@ class ProjectVerificationService:
             if routing.get("execution_backend", "systemd") != "systemd":
                 raise ProjectVerificationError("project execution backend is unsupported")
             install_allowed = "network.read" in permissions
-            if not install_allowed:
-                actor_id = getattr(record, "actor_id", None)
-                checker = getattr(self.repository, "is_capability_approval_scope_approved", None)
-                if isinstance(actor_id, UUID) and callable(checker):
-                    scope = capability_approval_scope(CapabilityRequest(
-                        tenant_id=tenant_id, user_id=actor_id, agent_id=actor,
-                        capability="command", operation="run", resource=PROJECT_VERIFY_RESOURCE,
-                        arguments={}, run_id=run_id, idempotency_key="project-verification-scope",
-                    ))
+            actor_id = getattr(record, 'actor_id', None)
+            if not install_allowed and isinstance(actor_id, UUID):
+                request = CapabilityRequest(tenant_id=tenant_id, user_id=actor_id, agent_id=actor,
+                    capability='command', operation='run', resource=PROJECT_VERIFY_RESOURCE,
+                    arguments={}, run_id=run_id, idempotency_key=action_key or 'project-verification-scope')
+                if action_key:
+                    install_allowed = await has_exact_project_install_approval(self.repository, request)
+                if not install_allowed:
+                    conversation_checker = getattr(self.repository, 'is_conversation_capability_approved', None)
+                    role = getattr(record, 'actor_role', None)
+                    if action_key and callable(conversation_checker) and isinstance(role, Role):
+                        install_allowed = await conversation_checker(request, role=role) is True
+                checker = getattr(self.repository, 'is_capability_approval_scope_approved', None)
+                if not install_allowed and callable(checker):
+                    scope = capability_approval_scope(request)
                     approved = checker(tenant_id, run_id, scope)
                     install_allowed = bool(
                         await cast(Awaitable[object], approved) if isawaitable(approved) else approved
@@ -639,7 +670,7 @@ class ProjectVerificationService:
             return await self._durable.verify(tenant_id=tenant_id, run_id=run_id,
                                               actor=actor, action_key=action_key)
         try:
-            result = await self._verify(tenant_id=tenant_id, run_id=run_id, actor=actor)
+            result = await self._verify(tenant_id=tenant_id, run_id=run_id, actor=actor, action_key=action_key)
             self._pending_python_products.pop(key, None)
             return result
         except BaseException:
@@ -647,7 +678,8 @@ class ProjectVerificationService:
             discard_product(self.generated_file_store, self._pending_python_products.pop(key, None))
             raise
 
-    async def _verify(self, *, tenant_id: UUID, run_id: UUID, actor: str) -> Mapping[str, JsonValue]:
+    async def _verify(self, *, tenant_id: UUID, run_id: UUID, actor: str,
+                      action_key: str = '') -> Mapping[str, JsonValue]:
         from agent_hub.skills.sandbox.project import (
             ProjectSystemdSandbox,
             project_source_fingerprint,
@@ -672,7 +704,7 @@ class ProjectVerificationService:
                 raise ProjectVerificationError('generated_acceptance_unavailable_or_changed')
             if context.envelope.manifest.stack == 'python':
                 return await self._python_generated.verify(context, actor)
-            invocation = await self._invocation(tenant_id, run_id, actor)
+            invocation = await self._invocation(tenant_id, run_id, actor, action_key=action_key)
             await self._current_generated(context, actor)
             generated_result = await self._run_original_contract(invocation, context.stored, original=False, actor=actor)
             generated_receipt = dict(cast(Mapping[str, JsonValue], generated_result['verification']))
@@ -681,17 +713,17 @@ class ProjectVerificationService:
             if not isinstance(evidence, Mapping):
                 raise ProjectVerificationError('generated_acceptance_test_evidence_missing')
             binding = generated_verification_binding(context, source, evidence)
-            await self._invocation(tenant_id, run_id, actor)
+            await self._invocation(tenant_id, run_id, actor, action_key=action_key)
             await self._current_generated(context, actor)
             generated_receipt['generated_acceptance_sha256'] = context.envelope.sha256
             self._receipts[key] = (invocation, source)
-            self._generated_receipts[key] = _GeneratedReceipt(context, source, actor)
+            self._generated_receipts[key] = _GeneratedReceipt(context, source, actor, action_key)
             return {'verification': generated_receipt, 'generated_project_acceptance': binding,
                     'summary': 'Generated acceptance criteria, dependencies, build and named tests verified in isolation.'}
         python = await self._python.select(tenant_id, run_id, actor)
         if python is not None:
             return await self._python.verify(python, actor)
-        invocation = await self._invocation(tenant_id, run_id, actor)
+        invocation = await self._invocation(tenant_id, run_id, actor, action_key=action_key)
         stored = await self._original_scope(invocation)
         if stored is not None:
             contract_result = await self._run_original_contract(invocation, stored.stored, original=False, actor=actor)
@@ -700,8 +732,13 @@ class ProjectVerificationService:
             binding = stored.binding(source)
             self._receipts[key] = (invocation, source)
             self._original_receipts[key] = binding
+            lockfile = self._node_lockfiles.get(key)
             return {'verification': receipt, 'original_check_contract': binding,
-                    'summary': 'Original checks preserved; dependencies, build and tests verified in isolation.'}
+                    'summary': ('Original checks preserved; dependencies, build and tests verified in isolation.'
+                                if lockfile is None else
+                                'Original checks preserved; dependencies, build and tests verified in isolation. '
+                                'workspace.bundle includes the verified npm package-lock.json automatically; '
+                                'continue with workspace.bundle without editing the lockfile.')}
         try:
             before = await project_source_fingerprint(self.root, invocation)
             await self._begin_verification(tenant_id=tenant_id, run_id=run_id, actor=actor,
@@ -750,11 +787,11 @@ class ProjectVerificationService:
         generated = self._generated_receipts.get((tenant_id, run_id))
         if generated is not None:
             try:
-                invocation = await self._invocation(tenant_id, run_id, generated.actor)
+                invocation = await self._invocation(tenant_id, run_id, generated.actor, action_key=generated.action_key)
                 await self._current_generated(generated.context, generated.actor)
                 if await project_source_fingerprint(self.root, invocation) != generated.source_sha256:
                     raise ValueError
-                await self._invocation(tenant_id, run_id, generated.actor)
+                await self._invocation(tenant_id, run_id, generated.actor, action_key=generated.action_key)
                 await self._current_generated(generated.context, generated.actor)
                 return generated.source_sha256
             except (asyncio.CancelledError, ProcessCleanupIncomplete):
@@ -797,7 +834,7 @@ class ProjectVerificationService:
         original = self._python.receipts.get(key)
         receipt = generated if generated is not None else original
         if receipt is None:
-            return None  # Node keeps its existing source-only delivery contract.
+            return None
         ref = receipt.product
         if self.generated_file_store is None:
             if ref is not None:
@@ -822,7 +859,8 @@ def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _validate_report(text: str, *, expected_source: str) -> Mapping[str, JsonValue]:
+def _validate_report(text: str, *, expected_source: str,
+                     expected_contract_binding: Mapping[str, JsonValue] | None = None) -> Mapping[str, JsonValue]:
     try:
         if len(text.encode("utf-8")) > 262144:
             raise ValueError
@@ -834,6 +872,9 @@ def _validate_report(text: str, *, expected_source: str) -> Mapping[str, JsonVal
             or _SHA.fullmatch(expected_source) is None):
             raise ValueError
         if report.get("status") == "blocked":
+            if (expected_contract_binding is not None
+                    and report.pop('original_check_contract', None) != expected_contract_binding):
+                raise ValueError
             prerequisite = validate_project_prerequisite_report(report, expected_source)
             raise ProjectVerificationError("project verification blocked by execution prerequisites",
                                            project_prerequisite=prerequisite)

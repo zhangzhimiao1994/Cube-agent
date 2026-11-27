@@ -1,14 +1,21 @@
 """Consume only this Hybrid execution's bound native Dispatch delivery outputs."""
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
-from uuid import UUID
+from uuid import UUID, uuid5
 
+from agent_hub.models.gateway import ConservativeTokenEstimator
+from agent_hub.models.types import ModelRequest
+from agent_hub.runtime import direct_delivery_report
 from agent_hub.runtime.contracts import Artifact, JsonValue, TaskContext
 from agent_hub.runtime.crew.delivery_report import final_evidence
 
 POLICY = "engineering_hybrid_report_version"
 INPUT = "hybrid_delivery_report_input"
+REVIEW_CONTEXT = "hybrid_review_context"
+_REVIEW_TEXT_BYTES = 1_200
+_FINAL_REPORT_OUTPUT_RESERVE = 768
 
 
 def selected(context: TaskContext) -> bool:
@@ -49,6 +56,111 @@ def delivery(context: TaskContext, artifacts: Sequence[Artifact], *,
                 "upstream_report_artifact_id": str(report.id),
                 "upstream_report_sha256": report.content_sha256}, required
     raise ValueError("hybrid final delivery report is missing")
+
+
+def review_context_id(run_id: UUID, report_id: UUID) -> UUID:
+    return uuid5(run_id, f"{REVIEW_CONTEXT}:{report_id}")
+
+
+def _original_review_evidence(
+    context: TaskContext, inventory: Mapping[str, JsonValue],
+) -> tuple[Artifact | None, dict[str, JsonValue]]:
+    observations = tuple(item for item in context.artifacts
+                         if item.type == "original_project_observation"
+                         and item.producer == "original_project_preparer"
+                         and item.content_sha256 == item.recompute_content_sha256())
+    if len(observations) != 1:
+        return None, {}
+    original = observations[0]
+    observation = original.content.get("observation")
+    if not isinstance(observation, Mapping) or observation.get("status") not in ("passed", "failed"):
+        return None, {}
+    verification = observation.get("verification")
+    if (not isinstance(verification, Mapping) or verification.get("source_sha256")
+            != original.content.get("original_source_sha256")):
+        return None, {}
+    checks = verification.get("checks")
+    phases: list[JsonValue] = []
+    if isinstance(checks, tuple | list):
+        for item in checks:
+            if isinstance(item, Mapping) and item.get("phase") in ("install", "build", "test"):
+                diagnostic = item.get("execution_diagnostic")
+                status = item.get("status")
+                if status in ("passed", "failed", "not_run"):
+                    exit_code = diagnostic.get("exit_code") if isinstance(diagnostic, Mapping) else None
+                    phases.append({"phase": item.get("phase"), "status": status,
+                                   "exit_code": exit_code if type(exit_code) is int else None})
+    diagnostic = observation.get("execution_diagnostic")
+    compiler_codes: tuple[str, ...] = ()
+    if isinstance(diagnostic, Mapping):
+        codes = {code for key in ("stdout", "stderr") if isinstance(text := diagnostic.get(key), str)
+                 for code in re.findall(r"\bTS[0-9]{4}\b", text)}
+        compiler_codes = tuple(sorted(codes)[:8])
+    evidence: dict[str, JsonValue] = {
+        "initial_verification": {"status": observation.get("status"), "checks": tuple(phases),
+                                 "compiler_codes": compiler_codes},
+    }
+    original_source = original.content.get("source_context")
+    before = original_source.get("files") if isinstance(original_source, Mapping) else None
+    after = inventory.get("members")
+    if isinstance(before, tuple | list) and isinstance(after, tuple | list):
+        entries = {row.get("path"): row.get("source_sha256") for row in after if isinstance(row, Mapping)
+                   and isinstance(row.get("path"), str) and isinstance(row.get("source_sha256"), str)}
+        compared: list[str] = []
+        changed: list[str] = []
+        for row in before:
+            if isinstance(row, Mapping) and isinstance(path := row.get("path"), str) and path in entries:
+                compared.append(path)
+                if entries[path] != row.get("sha256"):
+                    changed.append(path)
+        evidence["compared_original_file_count"] = len(compared)
+        evidence["changed_compared_original_paths"] = tuple(sorted(changed))
+        evidence["original_comparison_complete"] = (
+            isinstance(original_source, Mapping) and len(compared) == original_source.get("file_count")
+        )
+    return original, evidence
+
+
+def review_context(
+    context: TaskContext, artifacts: Sequence[Artifact], *, output_ids: set[UUID],
+) -> tuple[Artifact, int]:
+    """Project verified facts for discussion and reserve room for the final report."""
+    verified, required = delivery(context, artifacts, output_ids=output_ids)
+    report = required[0]
+    text = report.content["text"]
+    assert isinstance(text, str)  # Validated by delivery().
+    projected = direct_delivery_report.evidence(context, verified)
+    upstream = required
+    inventory = verified.get("archive_inventory")
+    if isinstance(inventory, Mapping):
+        projected.pop("workspace_file_count", None)
+        projected["archive_inventory"] = inventory
+        projected["review_stage"] = (
+            "Review the built archive and verification. The final user-facing summary and download link are "
+            "published after this review and do not need to exist yet."
+        )
+        original, observations = _original_review_evidence(context, inventory)
+        projected.update(observations)
+        if original is not None:
+            upstream = (*required, original)
+    handoff = Artifact(
+        id=review_context_id(context.run_id, report.id),
+        type=REVIEW_CONTEXT,
+        producer="hybrid",
+        content={
+            "delivery": projected,
+            "crew_report_excerpt": text.encode()[:_REVIEW_TEXT_BYTES].decode(errors="ignore"),
+            "crew_report_sha256": report.content_sha256,
+            "notice": "Review context only. Use authorized tools and obtain all required approvals.",
+        },
+        source_ids=tuple(sorted({str(item.id) for item in upstream})),
+    )
+    report_reserve = ConservativeTokenEstimator().estimate(ModelRequest(
+        logical_model="main",
+        messages=direct_delivery_report.messages(context, verified),
+        max_output_tokens=_FINAL_REPORT_OUTPUT_RESERVE,
+    ))
+    return handoff, report_reserve
 
 
 def framed(context: TaskContext) -> tuple[dict[str, JsonValue], tuple[Artifact, ...]]:

@@ -34,8 +34,11 @@ from agent_hub.runtime.contracts import (
     validate_publication_checkpoint,
 )
 from agent_hub.runtime.direct import (
+    _ORIGINAL_REPORT_SCOPE,
     _is_workspace_project_delivery,
     _original_project_terminal_artifact_matches,
+    _original_report_consumer_scope,
+    _original_workspace_checkpoint_selected,
 )
 from agent_hub.runtime.failure_reason import (
     MAX_FAILURE_REASON_LENGTH,
@@ -375,16 +378,38 @@ class HybridRuntime:
                 handoff_artifacts = _bounded_handoff_artifacts(
                     _discussion_handoff_artifacts(tuple(artifacts))
                     if is_discussion
-                    else tuple(artifacts)
+                    else tuple(item for item in artifacts if item.type != hybrid_delivery_report.REVIEW_CONTEXT)
                 )
+                report_reserve = 0
+                if (is_discussion and stage_index > 0 and hybrid_delivery_report.selected(context)
+                        and _is_workspace_project_delivery(context)):
+                    review_context, reserve = hybrid_delivery_report.review_context(
+                        context, artifacts, output_ids=output_ids,
+                    )
+                    registered = next((item for item in artifacts if item.id == review_context.id), None)
+                    if registered is not None and registered != review_context:
+                        raise RuntimeExecutionError("hybrid discussion handoff changed after checkpoint")
+                    # Legacy in-flight discussions retain the handoff that produced their requests.
+                    if child_checkpoint is None or registered is not None:
+                        if remaining_tokens <= reserve:
+                            raise RuntimeExecutionError("hybrid token budget exhausted")
+                        if registered is None:
+                            await self._repository.put(context.tenant_id, context.run_id, review_context)
+                            known.add(review_context.id)
+                            artifacts.append(review_context)
+                        input_ids.add(review_context.id)
+                        handoff_artifacts = (review_context,)
+                        report_reserve = reserve
                 if (mode is TaskMode.DIRECT and hybrid_delivery_report.selected(context)
                         and _is_workspace_project_delivery(context)):
                     _, required = hybrid_delivery_report.delivery(context, artifacts, output_ids=output_ids)
                     required_ids = {item.id for item in required}
                     handoff_artifacts = _bounded_handoff_artifacts(
-                        (*required, *(item for item in artifacts if item.id not in required_ids)))
+                        (*required, *(item for item in artifacts
+                                     if item.id not in required_ids
+                                     and item.type != hybrid_delivery_report.REVIEW_CONTEXT)))
                 stage_budget = _StageBudget(
-                    token_limit=remaining_tokens,
+                    token_limit=remaining_tokens - report_reserve,
                     timeout_limit=stage_timeout,
                     model_scope=model_scope,
                     checkpoint_tokens=(
@@ -405,7 +430,7 @@ class HybridRuntime:
                     input_artifact_ids=input_ids,
                 )
                 stage_budget.token_source = token_source.remaining(
-                    spent=spent_tokens,
+                    spent=spent_tokens + report_reserve,
                     checkpoint_baseline=stage_budget.checkpoint_token_baseline,
                 )
                 child_events = (
@@ -435,14 +460,14 @@ class HybridRuntime:
                 async with closing_runtime_events(child_events) as events:
                     async for event in events:
                         remaining_tokens = max(0, token_source.limit - spent_tokens)
-                        stage_budget.token_limit = remaining_tokens
+                        stage_budget.token_limit = max(0, remaining_tokens - report_reserve)
                         sequence = event.sequence + 1
                         if event.kind is EventKind.CHECKPOINT_SAVED:
                             if event.checkpoint is None:
                                 raise RuntimeExecutionError(
                                     "hybrid child checkpoint is unavailable"
                                 )
-                            if stage_budget.consumed_tokens > remaining_tokens:
+                            if stage_budget.consumed_tokens > stage_budget.token_limit:
                                 raise RuntimeExecutionError(
                                     "hybrid child exceeded token budget"
                                 )
@@ -523,7 +548,7 @@ class HybridRuntime:
                             output_ids.add(event.artifact.id)
                         yield event
                 remaining_tokens = max(0, token_source.limit - spent_tokens)
-                if stage_budget.consumed_tokens > remaining_tokens:
+                if stage_budget.consumed_tokens > max(0, remaining_tokens - report_reserve):
                     raise RuntimeExecutionError("hybrid child exceeded token budget")
                 spent_tokens += stage_budget.consumed_tokens
                 remaining_tokens = max(0, token_source.limit - spent_tokens)
@@ -754,6 +779,10 @@ class HybridRuntime:
         allow_gateway_failure: bool = False,
     ) -> AsyncIterator[RunEvent]:
         participants = getattr(self._discussion, "participant_ids", ("main", "reviewer"))
+        review_participants = getattr(self._discussion, "hybrid_review_participant_ids", None)
+        if (len(artifacts) == 1 and artifacts[0].type == hybrid_delivery_report.REVIEW_CONTEXT
+                and callable(review_participants)):
+            participants = review_participants(checkpoint) or participants
         if not isinstance(participants, tuple) or not 2 <= len(participants) <= 8:
             raise RuntimeExecutionError("discussion participants are invalid")
         yield RunEvent(
@@ -806,8 +835,7 @@ class HybridRuntime:
                 and _is_workspace_project_delivery(parent)):
             _, required = hybrid_delivery_report.delivery(parent, artifacts,
                 output_ids={item.id for item in artifacts if item.id not in stage_budget.input_artifact_ids})
-            routing = {**routing, hybrid_delivery_report.INPUT: {
-                str(item.id): item.content_sha256 for item in required}}
+            routing = _direct_report_routing(parent, required)
         child_context = TaskContext(
             run_id=parent.run_id,
             tenant_id=parent.tenant_id,
@@ -938,7 +966,10 @@ class HybridRuntime:
             if required:
                 main = next((item for item in reversed(artifacts)
                     if item.id in output_ids and direct_delivery_report.valid(context, item)), None)
-                anchors = (*((main,) if main is not None else ()), *required)
+                review_id = hybrid_delivery_report.review_context_id(context.run_id, required[0].id)
+                review_context = next((item for item in artifacts if item.id == review_id), None)
+                anchors = (*((main,) if main is not None else ()), *required,
+                           *((review_context,) if review_context is not None else ()))
                 anchor_ids = {item.id for item in anchors}
                 checkpoint_artifacts = _bounded_handoff_artifacts(
                     (*anchors, *(item for item in artifacts if item.id not in anchor_ids)))
@@ -988,9 +1019,21 @@ class HybridRuntime:
         self._validate_checkpoint(checkpoint, context)
         child = _child_checkpoint_from_state(checkpoint)
         if child is not None and child.mode is TaskMode.DIRECT:
-            validate_publication_checkpoint(self._synthesizer, child, context.model_copy(update={
-                "mode": TaskMode.DIRECT, "checkpoint": child,
-            }))
+            child_context = context.model_copy(update={"mode": TaskMode.DIRECT, "checkpoint": child})
+            if hybrid_delivery_report.selected(context) and _is_workspace_project_delivery(context):
+                outputs = checkpoint.state.get("output_artifact_registry")
+                if not isinstance(outputs, Mapping):
+                    raise RuntimeExecutionError("hybrid final report output registry is unavailable")
+                current = tuple(item for item in context.artifacts
+                                if outputs.get(str(item.id)) == item.content_sha256
+                                and item.recompute_content_sha256() == item.content_sha256)
+                _, required = hybrid_delivery_report.delivery(
+                    context, current, output_ids={item.id for item in current},
+                )
+                child_context = child_context.model_copy(update={
+                    "routing_decision": _direct_report_routing(context, required),
+                })
+            validate_publication_checkpoint(self._synthesizer, child, child_context)
 
     def _validate_checkpoint(self, checkpoint: RuntimeCheckpoint, context: TaskContext) -> None:
         if (
@@ -1526,12 +1569,28 @@ def _has_final_attachment(artifact: Artifact) -> bool:
     return final_attachment_result((view,)) is not None
 
 
+def _direct_report_routing(
+    context: TaskContext, required: tuple[Artifact, ...],
+) -> Mapping[str, JsonValue]:
+    return {**context.routing_decision, hybrid_delivery_report.INPUT: {
+        str(item.id): item.content_sha256 for item in required}}
+
+
+def final_report_delivery(
+    context: TaskContext, delivery: Mapping[str, JsonValue],
+) -> Mapping[str, JsonValue]:
+    """Match the exact delivery binding written by the Direct child."""
+    if _original_workspace_checkpoint_selected(context.model_copy(update={"mode": TaskMode.DIRECT})):
+        return {**delivery, _ORIGINAL_REPORT_SCOPE: _original_report_consumer_scope(context)}
+    return delivery
+
+
 def _final_report_ready(context: TaskContext, artifacts: list[Artifact], output_ids: set[UUID]) -> bool:
     if not hybrid_delivery_report.selected(context) or not _is_workspace_project_delivery(context):
         return True
     try:
         expected, required = hybrid_delivery_report.delivery(context, artifacts, output_ids=output_ids)
-        expected_digest = direct_delivery_report.digest(expected)
+        expected_digest = direct_delivery_report.digest(final_report_delivery(context, expected))
         required_ids = {str(item.id) for item in required}
         return any(item.id in output_ids and direct_delivery_report.valid(context, item)
                    and isinstance(item.content.get("workspace_delivery"), Mapping)

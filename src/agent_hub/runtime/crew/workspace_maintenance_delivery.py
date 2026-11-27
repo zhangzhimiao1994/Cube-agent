@@ -9,6 +9,39 @@ from uuid import UUID
 
 from agent_hub.runtime.contracts import Artifact, JsonValue
 
+PROTECTED_WORKSPACE_WRITE_REASON = "original project checks are protected from modification"
+PROTECTED_WORKSPACE_WRITE_MESSAGE = (
+    PROTECTED_WORKSPACE_WRITE_REASON + ". Leave existing configuration, dependency declarations and tests intact. "
+    "Use the original observation's editable paths to continue the repair."
+)
+WORKSPACE_WRITE_PATH_REJECTIONS = frozenset({
+    "workspace path must be unpadded and non-blank",
+    "workspace path must not contain control characters",
+    "workspace path must use POSIX separators",
+    "workspace path must be relative",
+    "workspace path must not escape the session",
+    "workspace path must not contain hidden files",
+})
+
+
+def confirmed_workspace_write_rejection(
+    row: Mapping[str, JsonValue], artifact: Artifact, result: Mapping[str, JsonValue],
+) -> bool:
+    """Recognize a bound rejection raised before workspace.write_text mutates source."""
+    if (
+        row.get("status") != "rejected" or row.get("name") != "workspace.write_text"
+        or artifact.source_ids != (row.get("trigger_model_artifact_id"),)
+        or set(result) != {"status", "error_code", "message", "tool_name", "rejected_arguments"}
+        or result["status"] != "rejected" or result["tool_name"] != "workspace.write_text"
+        or not isinstance(result["rejected_arguments"], Mapping)
+    ):
+        return False
+    code, message = result["error_code"], result["message"]
+    return (
+        code == "protected_project_path" and message == PROTECTED_WORKSPACE_WRITE_MESSAGE
+        or code == "invalid_workspace_path" and isinstance(message, str) and message in WORKSPACE_WRITE_PATH_REJECTIONS
+    )
+
 
 def _file_metadata(value: object) -> tuple[str, str, int] | None:
     if not isinstance(value, Mapping):
@@ -38,6 +71,7 @@ def maintenance_delivery_ready(
     writes: dict[str, tuple[tuple[int, int, int], tuple[str, str, int]]] = {}
     bundles: list[tuple[tuple[int, int, int], Mapping[str, JsonValue]]] = []
     positions: set[tuple[int, int, int]] = set()
+    rejected_write = False
     for key, row in states.items():
         name = row.get("name")
         if row.get("step_id") != step_id or name not in {"workspace.write_text", "workspace.bundle"}:
@@ -50,7 +84,7 @@ def maintenance_delivery_ready(
         if prior_attempt > attempt or (prior_attempt == attempt and prior_round >= round_index):
             continue
         position = prior_attempt, prior_round, index
-        if position in positions or row.get("status") != "succeeded":
+        if position in positions:
             return False
         positions.add(position)
         artifact = artifacts.get(key)
@@ -67,6 +101,11 @@ def maintenance_delivery_ready(
         result = artifact.content.get("result")
         if not isinstance(result, Mapping):
             return False
+        if confirmed_workspace_write_rejection(row, artifact, result):
+            rejected_write = True
+            continue
+        if row.get("status") != "succeeded":
+            return False
         if name == "workspace.write_text":
             metadata = result.get("workspace_files")
             if isinstance(metadata, tuple | list):
@@ -82,7 +121,7 @@ def maintenance_delivery_ready(
                 writes[item[0]] = position, item
         else:
             bundles.append((position, result))
-    if not writes and require_write:
+    if not writes and (require_write or rejected_write):
         return False
     latest_write = max((position for position, _ in writes.values()), default=(-1, -1, -1))
     expected = {path: item for path, (_, item) in writes.items()}

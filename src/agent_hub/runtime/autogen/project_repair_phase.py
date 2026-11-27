@@ -14,6 +14,8 @@ from agent_hub.domain.runs import TaskMode
 from agent_hub.runtime.autogen.engineering_delivery import (
     engineering_progress,
     engineering_work_progress,
+    managed_node_verification_state,
+    managed_node_verify_deferred,
 )
 from agent_hub.runtime.autogen.model_tool_correction import (
     TOOL_CORRECTION_POLICY,
@@ -442,21 +444,18 @@ def _known_batch(context: TaskContext, models: Sequence[Mapping[str, JsonValue]]
     return True
 
 
-def diagnostic_progress(
-    context: TaskContext, *, phase: Mapping[str, JsonValue] | None,
-    models: Sequence[Mapping[str, JsonValue]], tools: Sequence[Mapping[str, JsonValue]],
-    artifacts: Sequence[Artifact],
-) -> dict[str, int]:
-    """One complete novel observation per failed-source/work epoch, never delivery credit."""
-    version = context.routing_decision.get(DIAGNOSTIC_POLICY)
-    if type(version) is not int or version != 1 or phase is None:
-        return {}
+def source_failure_feedback(
+    context: TaskContext, *, phase: Mapping[str, JsonValue],
+    tools: Sequence[Mapping[str, JsonValue]], artifacts: Sequence[Artifact],
+    allowed_tools: Mapping[str, Sequence[str]],
+) -> tuple[Artifact, Mapping[str, JsonValue]] | None:
+    """Read the pinned diagnosis, or prove that its ledger marker has no failed check."""
     _need(selected(context) and isinstance(phase, Mapping))
     source, position = phase.get('source_tool_count'), phase.get('failure_tool_position')
     _need(type(source) is int and 0 < source <= len(tools))
     assert isinstance(source, int)
     if position is None:
-        return {}
+        return None
     _need(type(position) is int and 0 <= position < source)
     assert isinstance(position, int)
     by_id = {str(item.id): item for item in artifacts}
@@ -468,18 +467,57 @@ def diagnostic_progress(
           and failure_row.get('artifact_sha256') == phase.get('failure_artifact_sha256'))
     assert failure is not None
     result = failure.content.get('result')
-    _need(isinstance(result, Mapping) and (
-        execution_failure_result(result, tool_name=failure_row.get('name')) == result
-        or generated_draft_artifact_feedback(failure, context=context, actor=failure.producer) == result))
+    _need(isinstance(result, Mapping))
+    assert isinstance(result, Mapping)
+    if (execution_failure_result(result, tool_name=failure_row.get('name')) == result
+            or generated_draft_artifact_feedback(failure, context=context, actor=failure.producer) == result):
+        return failure, result
+
+    # Historical reuse feedback is recorded as failed for replay, although no
+    # check ran. Match it against the earlier receipt and require a later,
+    # still-current verification in the immutable source checkpoint.
+    _need(failure_row.get('name') == 'project.verify'
+          and managed_node_verify_deferred(result) and result.get('status') == 'reused')
+    prior = managed_node_verification_state(
+        context, tool_entries=tools[:position], artifacts=artifacts, allowed_tools=allowed_tools,
+    )
+    verified = managed_node_verification_state(
+        context, tool_entries=tools[:source], artifacts=artifacts, allowed_tools=allowed_tools,
+    )
+    _need(prior.cached is not None and prior.feedback == result and verified.cached is not None
+          and any(row.get('name') == 'project.verify' and row.get('status') == 'succeeded'
+                  and row.get('idempotency_key') == verified.cached.action_key
+                  for row in tools[position + 1:source]))
+    return None
+
+
+def diagnostic_progress(
+    context: TaskContext, *, phase: Mapping[str, JsonValue] | None,
+    models: Sequence[Mapping[str, JsonValue]], tools: Sequence[Mapping[str, JsonValue]],
+    artifacts: Sequence[Artifact],
+) -> dict[str, int]:
+    """One complete novel observation per failed-source/work epoch, never delivery credit."""
+    version = context.routing_decision.get(DIAGNOSTIC_POLICY)
+    if type(version) is not int or version != 1 or phase is None:
+        return {}
     allowed: dict[str, tuple[str, ...]] = {}
     for row in tools:
         actor, name = row.get('actor'), row.get('name')
         if isinstance(actor, str) and isinstance(name, str):
             allowed[actor] = (*allowed.get(actor, ()), name)
+    diagnosis = source_failure_feedback(
+        context, phase=phase, tools=tools, artifacts=artifacts, allowed_tools=allowed,
+    )
+    if phase.get('failure_tool_position') is None:
+        return {}
     end = next((index for index, row in enumerate(tools)
                 if row.get('status') not in {'succeeded', 'failed'}), len(tools))
     _need(not engineering_progress(context, tool_entries=tools[:end], artifacts=artifacts,
                                    allowed_tools=allowed).uncertain)
+    if diagnosis is None:
+        return {}
+    source = cast(int, phase['source_tool_count'])
+    by_id = {str(item.id): item for item in artifacts}
     seen: set[str] = set()
     credits: dict[str, int] = {}
     readonly = {'read_context', 'project.inspect', 'workspace.read', 'workspace_read',

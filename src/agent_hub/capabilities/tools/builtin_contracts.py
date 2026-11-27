@@ -77,7 +77,9 @@ def builtin_tool_description(name: str) -> str | None:
     if name == "project.inspect":
         return (
             "Inspect this run's manifests, dependencies and build/test declarations without executing code. "
-            "Empty arguments inspect the project. python_build_profile contains Root-configured interpreter "
+            "For Node or TypeScript and for a first inspection, use the literal empty JSON object {}. "
+            "Only query python_catalog after observing the profile and its digest, and only for Python dependencies. "
+            "python_build_profile contains Root-configured interpreter "
             "and wheel candidates, not installation or readiness evidence. For python_offline_wheel_v1 use "
             "setuptools.build_meta, src package-dir, [tool.setuptools.packages.find] where=[src], and "
             "[tool.agent-hub.python-project] recipe=python_offline_wheel_v1, import-module=<package>, "

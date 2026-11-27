@@ -2211,15 +2211,15 @@ class DirectRuntime:
             separators=(",", ":"),
         )
         manifest_sha256 = hashlib.sha256(manifest.encode("utf-8")).hexdigest()
-        await self._execute_workspace_capability(
-            context,
-            name="workspace.write_text",
-            arguments={"path": "DELIVERY_MANIFEST.json", "content": manifest},
-            idempotency_key=(
-                f"direct-manifest-{context.run_id.hex}-{manifest_sha256[:16]}"
-            ),
-            deadline=deadline,
-        )
+        source_only_archive = context.routing_decision.get("source_only_archive") is True
+        if not source_only_archive:
+            await self._execute_workspace_capability(
+                context,
+                name="workspace.write_text",
+                arguments={"path": "DELIVERY_MANIFEST.json", "content": manifest},
+                idempotency_key=f"direct-manifest-{context.run_id.hex}-{manifest_sha256[:16]}",
+                deadline=deadline,
+            )
         verification: Mapping[str, JsonValue] | None = None
         verification_evidence: dict[str, JsonValue] = {}
         if _original_project_policy(context) or generated_history_selected(context) or verification_required is True or (
@@ -2230,13 +2230,15 @@ class DirectRuntime:
                 verification_trace=verification_trace,
                 verification_evidence=verification_evidence,
             )
+        archive_filename = context.routing_decision.get("archive_filename_template")
         result = await self._execute_workspace_capability(
             context,
             name="workspace.bundle",
             arguments={
                 "title": "Direct Project Workspace",
-                "filename": "direct-project.zip",
+                "filename": archive_filename if isinstance(archive_filename, str) else "direct-project.zip",
                 "presentation": "final_attachment",
+                **({"omit_runtime_manifest": True} if source_only_archive else {}),
             },
             idempotency_key=f"direct-bundle-{context.run_id.hex}-{manifest_sha256[:16]}",
             deadline=deadline,

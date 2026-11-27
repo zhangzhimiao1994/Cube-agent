@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import cast
 from uuid import UUID
 
+from agent_hub.capabilities.project_contracts import _editable
 from agent_hub.capabilities.project_inspection import is_python_catalog_query_feedback
 from agent_hub.domain.runs import TaskMode
 from agent_hub.runtime.autogen.model_tool_correction import (
@@ -168,6 +169,7 @@ def engineering_delivery_ready(
     writes: dict[str, tuple[str, str, int]] = {}
     verified: tuple[str, str] | None = None
     verified_result: Mapping[str, JsonValue] = {}
+    node = _NodeRepair.from_context(context, original_failure_observed(context)) if context is not None else None
     ready = False
     used: set[str] = set()
     for position, row in enumerate(tool_entries):
@@ -195,11 +197,18 @@ def engineering_delivery_ready(
         if not isinstance(result, Mapping):
             return False
         if status == "failed":
+            if node is not None and node.accept_lock_write_rejection(name, result):
+                continue
+            if (node is not None and node.cached is not None and result == node.cached.feedback()
+                    and (name == "project.verify" or name == "workspace.bundle" and node.readme_pending())):
+                continue
             # An observed failed check never becomes proof, but a later real
             # write/check/bundle can supersede it. Uncertain rows never get here.
             if name != "project.verify":
                 return False
             verified, ready = None, False
+            if node is not None:
+                node.cached = None
             continue
         if name == "workspace.write_text":
             metadata = result.get("workspace_files")
@@ -212,7 +221,8 @@ def engineering_delivery_ready(
             if item is None:
                 return False
             writes[item[0]] = item
-            verified, ready = None, False
+            if node is None or node.write(item[0], item[1]):
+                verified, ready = None, False
         elif name == "project.verify":
             source = _successful_source(result, context=context)
             if source is not None and not original_contract_binding_matches(context, result, source):
@@ -224,9 +234,15 @@ def engineering_delivery_ready(
             verified = (source, receipt_sha) if source is not None and (writes or not require_write) else None
             verified_result = result
             ready = False
+            if node is not None:
+                node.cached = (ManagedNodeVerification(actor, cast(str, row["idempotency_key"]), result, dict(node.files))
+                               if verified else None)
+        elif node is not None and name in {"workspace.read", "workspace_read", "read_context"}:
+            node.read(result)
         elif name == "workspace.bundle":
             ready = False
-            if (verified is None or result.get("verification_source_sha256") != verified[0]
+            if (verified is None or (node is not None and node.readme_pending())
+                or result.get("verification_source_sha256") != verified[0]
                 or generated_history_selected(context) and (
                     context is None or not generated_delivery_matches(context, verified_result, result))
                 or not original_contract_binding_matches(context, result, verified[0])
@@ -256,7 +272,182 @@ def engineering_delivery_ready(
                 )
         elif name not in _READ_ONLY:
             verified, ready = None, False
+            if node is not None:
+                node.cached = None
     return ready
+
+
+_VERIFY_DEFERRED = "managed_node_verification_deferred"
+_README_UPDATE = re.compile(
+    r"(?:^|[。！？；，,.!?:;\n])\s*(?:请\s*|please\s+)?"
+    r"(?:更新|完善|补充|编写|修改|(?:update|revise|edit|write)\s+(?:the\s+)?)\s*[`'\x22]?README\.md\b",
+    re.IGNORECASE,
+)
+
+
+def managed_node_verify_deferred(result: object) -> bool:
+    return isinstance(result, Mapping) and result.get("kind") == _VERIFY_DEFERRED
+
+
+def managed_node_lock_write_rejected(result: object) -> bool:
+    return managed_node_verify_deferred(result) and isinstance(result, Mapping) and result.get("status") == "write_rejected"
+
+
+def _managed_node_observation(context: TaskContext, original_failed: bool) -> Mapping[str, JsonValue] | None:
+    if not original_failed or python_history_selected(context):
+        return None
+    preparation = cast(Mapping[str, JsonValue], context.routing_decision["project_input_preparation"])
+    observation = cast(Mapping[str, JsonValue], preparation["observation"])
+    verification = cast(Mapping[str, JsonValue], observation["verification"])
+    runtime = verification.get("runtime")
+    return observation if isinstance(runtime, Mapping) and set(runtime) == {"node", "npm"} else None
+
+
+def managed_node_repair_selected(context: TaskContext) -> bool:
+    return _managed_node_observation(context, original_failure_observed(context)) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedNodeVerification:
+    actor: str
+    action_key: str
+    result: Mapping[str, JsonValue]
+    files: Mapping[str, str | None]
+
+    def same_write(self, result: Mapping[str, JsonValue]) -> bool:
+        files = result.get("workspace_files")
+        item = _file_metadata(files[0]) if isinstance(files, tuple | list) and len(files) == 1 else None
+        return item is not None and self.files.get(item[0]) == item[1]
+
+    def feedback(self) -> Mapping[str, JsonValue]:
+        receipt = cast(Mapping[str, JsonValue], self.result["verification"])
+        return {
+            "kind": _VERIFY_DEFERRED, "status": "reused", "execution_performed": False,
+            "source_sha256": receipt["source_sha256"],
+            "verification_receipt_sha256": hashlib.sha256(json.dumps(
+                receipt, default=dict, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            ).encode("ascii")).hexdigest(),
+            "recorded_checks": ("install", "build", "test"),
+            "message": ("The unchanged source already passed installation, build and tests. Continue with "
+                        "the user's remaining repository work, including requested documentation and ZIP delivery. "
+                        "Verify again after a real content change before bundling."),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedNodeVerificationState:
+    feedback: Mapping[str, JsonValue] | None = None
+    cached: ManagedNodeVerification | None = None
+    readme_pending: bool = False
+    lock_write_rejected: bool = False
+
+    def lock_write_feedback(self) -> Mapping[str, JsonValue] | None:
+        if self.cached is None or self.readme_pending or self.lock_write_rejected:
+            return None
+        return {
+            **self.cached.feedback(), "status": "write_rejected", "path": "package-lock.json",
+            "message": ("package-lock.json is protected. This write did not run. Call workspace.bundle now. "
+                        "The verifier supplies the trusted npm-generated lock when the project needs one."),
+        }
+
+
+@dataclass(slots=True)
+class _NodeRepair:
+    editable: tuple[str, ...]
+    files: dict[str, str | None]
+    checked: dict[str, str | None]
+    failure: Mapping[str, JsonValue] | None
+    complete_input: bool
+    require_readme_update: bool
+    original_readme: str | None
+    wrote_readme: bool = False
+    cached: ManagedNodeVerification | None = None
+    lock_write_rejected: bool = False
+
+    @classmethod
+    def from_context(cls, context: TaskContext, original_failed: bool) -> _NodeRepair | None:
+        observation = _managed_node_observation(context, original_failed)
+        if observation is None:
+            return None
+        from agent_hub.runtime.crew.adapter import _authorized_original_project_observation
+
+        managed = cast(Mapping[str, JsonValue], context.routing_decision["project_input"])
+        editable = tuple(cast(Sequence[str], managed["editable_paths"]))
+        artifact = _authorized_original_project_observation(context, context.artifacts)
+        preview = cast(Mapping[str, JsonValue], artifact.content["source_context"]) if artifact else {}
+        files: dict[str, str | None] = {
+            row["path"]: hashlib.sha256(row["content"].encode("utf-8")).hexdigest()
+            for row in cast(tuple[Mapping[str, str], ...], preview.get("files", ()))
+            if _editable(row["path"], editable)
+        }
+        return cls(editable, files, dict(files), observation, preview.get("truncated") is False,
+                   _editable("README.md", editable) and _README_UPDATE.search(context.request) is not None,
+                   files.get("README.md"))
+
+    def read(self, result: Mapping[str, JsonValue]) -> None:
+        path, text = result.get("path"), result.get("text")
+        if (isinstance(path, str) and _editable(path, self.editable) and path not in self.files
+                and result.get("truncated") is False):
+            if isinstance(text, str):
+                self.files[path] = self.checked[path] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if path == "README.md":
+                    self.original_readme = self.files[path]
+            elif result.get("status") == "not_found" and result.get("error_code") == "workspace.file_not_found":
+                self.files[path] = self.checked[path] = None
+
+    def write(self, path: str, digest: str) -> bool:
+        if not _editable(path, self.editable):
+            self.cached = None
+            return True
+        if self.files.get(path) == digest:
+            return False
+        if self.complete_input and path not in self.files:
+            self.checked[path] = None
+        self.files[path] = digest
+        self.cached = None
+        if path == "README.md":
+            self.wrote_readme = True
+        return True
+
+    def readme_pending(self) -> bool:
+        return self.require_readme_update and (
+            not self.wrote_readme or self.files.get("README.md") == self.original_readme
+        )
+
+    def accept_lock_write_rejection(self, name: str, result: Mapping[str, JsonValue]) -> bool:
+        if name != "workspace.write_text" or not managed_node_lock_write_rejected(result):
+            return False
+        state = ManagedNodeVerificationState(cached=self.cached, readme_pending=self.readme_pending(),
+                                             lock_write_rejected=self.lock_write_rejected)
+        if result != state.lock_write_feedback():
+            return False
+        self.lock_write_rejected = True
+        return True
+
+    def feedback(self) -> Mapping[str, JsonValue] | None:
+        if self.cached is not None:
+            return self.cached.feedback()
+        # Reads seed both snapshots. A path known only to the current snapshot
+        # has a successful write without a prior fingerprint to compare.
+        if self.failure is None or self.files != self.checked:
+            return None
+        diagnostic = self.failure.get("execution_diagnostic")
+        details: dict[str, JsonValue] = {}
+        if isinstance(diagnostic, Mapping):
+            for stream in ("stdout", "stderr"):
+                text = diagnostic.get(stream)
+                if isinstance(text, str):
+                    details[stream] = text
+        verification = self.failure.get("verification_failure", self.failure.get("verification"))
+        if isinstance(verification, Mapping) and isinstance(checks := verification.get("checks"), tuple):
+            details["checks"] = tuple({"phase": check.get("phase"), "status": check.get("status")}
+                                      for check in checks if isinstance(check, Mapping))
+        return {
+            "kind": _VERIFY_DEFERRED, "execution_performed": False, "status": "deferred",
+            "message": ("Use the recorded failure below. Read the relevant editable file if needed and "
+                        "change its contents within the allowed paths before calling project.verify again."),
+            "recorded_failure": details,
+        }
 
 
 def engineering_progress(
@@ -264,10 +455,32 @@ def engineering_progress(
     artifacts: Sequence[Artifact], allowed_tools: Mapping[str, Sequence[str]],
     completion_proposed: bool = False, recovering: bool = False,
 ) -> EngineeringProgress:
+    return _engineering_progress(context, tool_entries=tool_entries, artifacts=artifacts,
+        allowed_tools=allowed_tools, completion_proposed=completion_proposed, recovering=recovering)[0]
+
+
+def managed_node_verification_state(
+    context: TaskContext, *, tool_entries: Sequence[Mapping[str, JsonValue]],
+    artifacts: Sequence[Artifact], allowed_tools: Mapping[str, Sequence[str]],
+) -> ManagedNodeVerificationState:
+    progress, state = _engineering_progress(
+        context, tool_entries=tool_entries, artifacts=artifacts, allowed_tools=allowed_tools,
+    )
+    if progress.uncertain:
+        raise ValueError("managed Node verification history is invalid")
+    return state
+
+
+def _engineering_progress(
+    context: TaskContext, *, tool_entries: Sequence[Mapping[str, JsonValue]],
+    artifacts: Sequence[Artifact], allowed_tools: Mapping[str, Sequence[str]],
+    completion_proposed: bool = False, recovering: bool = False,
+) -> tuple[EngineeringProgress, ManagedNodeVerificationState]:
     """Interpret scoped native outcomes only. A model's text is never evidence."""
     by_id = {str(item.id): item for item in artifacts}
     inspected = existing = has_writes = seen = current = failed_current = False
     seen = failed_current = original_failure_observed(context)
+    node = _NodeRepair.from_context(context, failed_current)
     python = python_history_selected(context)
     known: dict[str, tuple[str, str, int]] = python_initial_files(context) if python else {}
     used: set[str] = set()
@@ -296,6 +509,15 @@ def engineering_progress(
             uncertain = True
             break
         if status == "failed":
+            if node is not None and node.accept_lock_write_rejection(name, result):
+                continue
+            if managed_node_verify_deferred(result):
+                if (node is None or result != node.feedback()
+                        or not (name == "project.verify" or name == "workspace.bundle"
+                                and node.cached is not None and node.readme_pending())):
+                    uncertain = True
+                    break
+                continue
             if name != "project.verify":
                 uncertain = True
                 break
@@ -308,6 +530,9 @@ def engineering_progress(
                 uncertain = True
                 break
             seen, current, failed_current = True, False, True
+            if node is not None:
+                node.failure, node.checked = result, dict(node.files)
+                node.cached = None
             continue
         if name == "project.inspect":
             if is_python_catalog_query_feedback(result):
@@ -338,6 +563,8 @@ def engineering_progress(
                             and operations.get("build") == operations.get("test") == "declared"
                             and isinstance(issues, tuple | list) and not issues
                             and (observed_package or python_project_inspection_declared(result)))
+        elif node is not None and name in {"workspace.read", "workspace_read", "read_context"}:
+            node.read(result)
         elif name == "workspace.write_text":
             files = result.get("workspace_files")
             item = _file_metadata(files[0]) if isinstance(files, tuple | list) and len(files) == 1 else _file_metadata(result)
@@ -345,30 +572,44 @@ def engineering_progress(
                 uncertain = True
                 break
             has_writes = True
-            current = False
-            if python_productive_change(context, item, known) if python else known.get(item[0]) != item:
-                failed_current = False
+            if node is not None:
+                if node.write(item[0], item[1]):
+                    current = False
+            else:
+                current = False
+                if python_productive_change(context, item, known) if python else known.get(item[0]) != item:
+                    failed_current = False
             known[item[0]] = item
         elif name == "project.verify":
             seen = True
             source = _successful_source(result, context=context)
             current = source is not None and original_contract_binding_matches(context, result, source)
             failed_current = not current and not python and not generated_history_selected(context)
+            if node is not None:
+                node.cached = (ManagedNodeVerification(actor, cast(str, row["idempotency_key"]), result, dict(node.files))
+                               if current else None)
+                if current:
+                    node.failure = None
             if (python or generated_history_selected(context)) and not current:
                 uncertain = True
                 break
         elif name not in _READ_ONLY | {"workspace.bundle"}:
             current = False
+            if node is not None:
+                node.cached = None
     bundle = not uncertain and engineering_delivery_ready(
         run_id=context.run_id, tool_entries=tool_entries, artifacts=artifacts,
         allowed_tools=allowed_tools, require_write=not existing, context=context,
     )
+    deferred = node.feedback() if node is not None else None
     return EngineeringProgress(
         inspected=inspected, existing_project=existing, has_writes=has_writes,
         verification_seen=seen, verification_current=current,
-        verification_failed_current=failed_current, bundle_current=bundle, uncertain=uncertain,
+        verification_failed_current=(deferred is not None and node.cached is None) if node is not None else failed_current,
+        bundle_current=bundle, uncertain=uncertain,
         completion_proposed=completion_proposed, recovering=recovering,
-    )
+    ), (ManagedNodeVerificationState(deferred, node.cached, node.readme_pending(), node.lock_write_rejected)
+        if node is not None else ManagedNodeVerificationState())
 
 
 def engineering_work_progress(
@@ -384,6 +625,7 @@ def engineering_work_progress(
     seen_writes = {item[:2] for item in python_initial_files(context).values()}
     seen_diagnoses: set[str] = set()
     productive_since_diagnosis = False
+    managed_node = managed_node_repair_selected(context)
     bootstrap_enabled = include_bootstrap_observations is True
     if bootstrap_enabled and "generated_project_preparation" in context.routing_decision:
         completed_end = next((index for index, row in enumerate(tool_entries)
@@ -468,7 +710,7 @@ def engineering_work_progress(
             receipt = result.get("verification")
             assert isinstance(receipt, Mapping)
             # Execution ids, log output and wall time describe attempts, not new work.
-            semantic = (source, {key: receipt[key] for key in (
+            semantic = source if managed_node else (source, {key: receipt[key] for key in (
                 "schema_version", "kind", "status", "recipe_sha256",
                 "environment_input_sha256", "environment_sha256", "runtime",
                 "generated_acceptance_sha256", "test_count",

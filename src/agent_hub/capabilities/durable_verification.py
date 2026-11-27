@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID, uuid4
 
 from agent_hub.capabilities.execution_authority import get_verification_authority
+from agent_hub.capabilities.node_lockfile import NodeLockfile
 from agent_hub.capabilities.project_prerequisites import (
     ProjectPrerequisiteObservation,
     validated_project_prerequisite_payload,
@@ -199,11 +200,16 @@ class DurableVerification:
         raise ValueError(_ERROR)
 
     @staticmethod
-    def _body(issued: VerificationRecord, kind: Kind, result: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    def _body(issued: VerificationRecord, kind: Kind, result: Mapping[str, JsonValue],
+              lockfile: NodeLockfile | None = None) -> Mapping[str, JsonValue]:
+        if lockfile is not None and kind != 'node_original':
+            raise ValueError(_ERROR)
         return _freeze_object({'schema_version': 1, 'scope': issued.authority.stable_scope(),
             'action_key': issued.action_key, 'generation': issued.generation,
             'execution_id': issued.execution_id, 'source_sha256': issued.source_sha256,
-            'kind': kind, 'result': result}, name='private verification receipt')
+            'kind': kind, 'result': result,
+            **({'npm_lockfile': lockfile.to_payload()} if lockfile is not None else {}),
+        }, name='private verification receipt')
 
     async def _failure_current(self, issued: VerificationRecord) -> Literal['python_original', 'python_generated']:
         from agent_hub.capabilities.scoped_read import authorized_workspace_scope
@@ -263,7 +269,8 @@ class DurableVerification:
                 raise ValueError(_ERROR)
 
         await current()
-        body = self._body(issued, self._kind(tenant, run) if failure_kind is None else failure_kind, result)
+        body = self._body(issued, self._kind(tenant, run) if failure_kind is None else failure_kind, result,
+            self.owner._node_lockfiles.get((tenant, run)) if failure_kind is None else None)
         artifact = Artifact(id=uuid4(), type=_TYPE if failure_kind is None else 'project_verification_failure',
             producer=_PRODUCER if failure_kind is None else 'trusted_project_failure_verifier',
             content=body if failure_kind is None else {**body, 'status': 'failed', 'purpose': 'failure_diagnostics_only'})
@@ -339,7 +346,7 @@ class DurableVerification:
                 previous.get('status') == 'running' or previous.get('action_key') == action_key
             ):
                 raise ValueError(_ERROR)
-            result = await self.owner._verify(tenant_id=tenant_id, run_id=run_id, actor=actor)
+            result = await self.owner._verify(tenant_id=tenant_id, run_id=run_id, actor=actor, action_key=action_key)
             attempt.product = self.owner._pending_python_products.get((tenant_id, run_id))
             if attempt.product != result.get('python_product'):
                 raise ValueError(_ERROR)
@@ -408,6 +415,7 @@ class DurableVerification:
             reference = issued.artifact_references[0]
             body = artifact.content
             kind, result = body.get('kind'), body.get('result')
+            lockfile = NodeLockfile.from_payload(body['npm_lockfile']) if 'npm_lockfile' in body else None
             if (type(artifact) is not Artifact or artifact.id != reference.id
                     or artifact.content_sha256 != reference.sha256
                     or artifact.recompute_content_sha256() != reference.sha256
@@ -417,7 +425,7 @@ class DurableVerification:
                     or type(body.get('generation')) is not int
                     or kind not in ('node_plain', 'node_original', 'node_generated', 'python_original', 'python_generated')
                     or not isinstance(result, Mapping)
-                    or body != self._body(issued, cast(Kind, kind), result)):
+                    or body != self._body(issued, cast(Kind, kind), result, lockfile)):
                 raise ValueError(_ERROR)
             if kind in ('python_original', 'python_generated'):
                 await restore_python_verification(self.owner, kind=cast(Literal['python_original', 'python_generated'], kind),
@@ -426,7 +434,8 @@ class DurableVerification:
             else:
                 await restore_node_verification(self.owner, kind=cast(Literal['node_plain', 'node_original', 'node_generated'], kind),
                     tenant_id=tenant_id, run_id=run_id, actor=actor, payload=result,
-                    source_sha256=issued.source_sha256, execution_id=issued.execution_id)
+                    source_sha256=issued.source_sha256, execution_id=issued.execution_id, action_key=issued.action_key,
+                    lockfile=lockfile)
             if (await self.owner.require_current_receipt(tenant_id, run_id) != issued.source_sha256
                     or await self.receipts.load(authority, generation=issued.generation) != issued):
                 raise ValueError(_ERROR)

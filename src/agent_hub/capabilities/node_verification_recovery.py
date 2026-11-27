@@ -16,6 +16,7 @@ from agent_hub.runtime.contracts import JsonValue, _freeze_object
 from agent_hub.subprocess_cleanup import ProcessCleanupIncomplete
 
 if TYPE_CHECKING:
+    from agent_hub.capabilities.node_lockfile import NodeLockfile
     from agent_hub.capabilities.project_verification import ProjectVerificationService
 
 
@@ -23,6 +24,7 @@ def _clear(owner: ProjectVerificationService, key: tuple[UUID, UUID]) -> None:
     owner._receipts.pop(key, None)
     owner._original_receipts.pop(key, None)
     owner._generated_receipts.pop(key, None)
+    owner._node_lockfiles.pop(key, None)
     owner._python.receipts.pop(key, None)
     owner._python_generated.receipts.pop(key, None)
 
@@ -62,7 +64,7 @@ async def restore_node_verification(
     owner: ProjectVerificationService, *,
     kind: Literal['node_plain', 'node_original', 'node_generated'],
     tenant_id: UUID, run_id: UUID, actor: str, payload: Mapping[str, JsonValue],
-    source_sha256: str, execution_id: str,
+    source_sha256: str, execution_id: str, action_key: str, lockfile: NodeLockfile | None = None,
 ) -> None:
     """Restore authenticated success, then recheck the live delivery gate.
 
@@ -90,7 +92,8 @@ async def restore_node_verification(
                 or type(tenant_id) is not UUID or type(run_id) is not UUID
                 or type(actor) is not str or not actor
                 or type(source_sha256) is not str
-                or re.fullmatch(r'[a-f0-9]{64}', source_sha256) is None):
+                or re.fullmatch(r'[a-f0-9]{64}', source_sha256) is None
+                or (lockfile is not None and kind != 'node_original')):
             raise ValueError
         data = _freeze_object(payload, name='Node verification recovery')
         expected_fields = {'verification', 'summary'}
@@ -114,7 +117,7 @@ async def restore_node_verification(
             raise ValueError
         if await owner._python.select(tenant_id, run_id, actor) is not None:
             raise ValueError
-        current = await owner._invocation(tenant_id, run_id, actor)
+        current = await owner._invocation(tenant_id, run_id, actor, action_key=action_key)
         if type(current) is not ProjectInvocation:
             raise ValueError
         invocation = ProjectInvocation.model_validate(
@@ -142,19 +145,24 @@ async def restore_node_verification(
             if (original is not None) != (kind == 'node_original'):
                 raise ValueError
             if original is not None:
-                original.stored.contract.require_current(await project_source_manifest(owner.root, invocation))
+                manifest = await project_source_manifest(owner.root, invocation)
+                original.stored.contract.require_current(manifest)
+                if lockfile is not None and {'package-lock.json', 'npm-shrinkwrap.json'} & manifest.keys():
+                    raise ValueError
                 original_binding = original.binding(source_sha256)
                 if data['original_check_contract'] != original_binding:
                     raise ValueError
 
-        latest = await owner._invocation(tenant_id, run_id, actor)
+        latest = await owner._invocation(tenant_id, run_id, actor, action_key=action_key)
         if latest.model_copy(update={'execution_id': execution_id}) != invocation:
             raise ValueError
         owner._receipts[key] = (invocation, source_sha256)
         if context is not None:
-            owner._generated_receipts[key] = _GeneratedReceipt(context, source_sha256, actor)
+            owner._generated_receipts[key] = _GeneratedReceipt(context, source_sha256, actor, action_key)
         elif original_binding is not None:
             owner._original_receipts[key] = original_binding
+            if lockfile is not None:
+                owner._node_lockfiles[key] = lockfile
         if await owner.require_current_receipt(tenant_id, run_id) != source_sha256:
             raise ValueError
         return

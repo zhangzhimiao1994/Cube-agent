@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
+    from agent_hub.capabilities.node_lockfile import NodeLockfile
     from agent_hub.capabilities.project_inspection import PythonCatalogQuery
     from agent_hub.capabilities.python_project_reports import PythonProjectFailure
     from agent_hub.capabilities.review_context import _WriteDispatch
@@ -33,6 +34,7 @@ from agent_hub.capabilities.project_contracts import ManagedProjectInput, Projec
 from agent_hub.capabilities.project_inspection import (
     PROJECT_INSPECT_TOOL,
     ProjectInspectionError,
+    PythonCatalogQueryInvalid,
     inspect_project,
 )
 from agent_hub.capabilities.project_prerequisites import ProjectPrerequisiteObservation
@@ -281,7 +283,9 @@ class RuntimeCapabilityGateway:
                                            if receipt_repository is not None else None))
             if project_workspace_dir is not None else None
         )
+        self._durable_project_verification = receipt_repository is not None
         self._project_delivery_receipts: dict[tuple[UUID, UUID], tuple[str, str]] = {}
+        self._live_original_verifications: dict[tuple[UUID, UUID], tuple[str, str, Mapping[str, JsonValue]]] = {}
         self._generated_delivery_bindings: dict[tuple[UUID, UUID], Mapping[str, JsonValue]] = {}
         self._project_contract_cache: OrderedDict[tuple[UUID, UUID, str], tuple[ProjectCheckContract, int]] = OrderedDict()
         self._project_contract_cache_bytes = 0
@@ -462,36 +466,44 @@ class RuntimeCapabilityGateway:
         if normalized_name == _WORKSPACE_BUNDLE_TOOL:
             return await self._execute_workspace_bundle(tenant_id, run_id, arguments)
         if normalized_name == PROJECT_INSPECT_TOOL:
-            if arguments and 'python_catalog' not in arguments:
+            empty_placeholder = set(arguments) == {'empty'}
+            if arguments and 'python_catalog' not in arguments and not empty_placeholder:
                 raise RuntimeCapabilityError("project.inspect takes no arguments other than python_catalog")
             if self._project_workspace_dir is None:
                 raise RuntimeCapabilityError("project inspection scope unavailable")
             try:
                 from agent_hub.capabilities.project_inspection import (
                     PythonCatalogQueryFeedback,
-                    PythonCatalogQueryInvalid,
+                    observed_node_project,
                     parse_python_catalog_query,
                     project_inspection_scope,
                 )
 
+                if (not arguments or set(arguments) == {'python_catalog'}) and await observed_node_project(
+                    repository=self._run_repository, tenant_id=tenant_id, run_id=run_id,
+                ):
+                    return await inspect_project(repository=self._run_repository, tenant_id=tenant_id,
+                        run_id=run_id, project_root=self._project_workspace_dir)
                 try:
                     catalog_query = parse_python_catalog_query(arguments)
+                    catalog_page = (await self._python_build_profile(tenant_id, run_id, catalog_query=catalog_query)
+                                    if catalog_query is not None else None)
                 except PythonCatalogQueryInvalid as error:
-                    # Only this exact pure parser outcome is correctable. Scope
+                    # Only the typed catalog-query outcome is correctable. Scope
                     # overrides and unrelated errors remain on the fatal path.
-                    if type(error) is not PythonCatalogQueryInvalid or set(arguments) != {'python_catalog'}:
+                    if (type(error) is not PythonCatalogQueryInvalid
+                            or (not empty_placeholder and set(arguments) != {'python_catalog'})):
                         raise
                     await project_inspection_scope(
                         repository=self._run_repository, tenant_id=tenant_id, run_id=run_id,
                     )
-                    return PythonCatalogQueryFeedback().to_payload()
+                    return PythonCatalogQueryFeedback(empty_placeholder=empty_placeholder).to_payload()
                 observation = dict(await inspect_project(
                     repository=self._run_repository, tenant_id=tenant_id, run_id=run_id,
                     project_root=self._project_workspace_dir,
                 ))
                 observation['python_build_profile'] = (
-                    await self._python_build_profile(tenant_id, run_id) if catalog_query is None
-                    else await self._python_build_profile(tenant_id, run_id, catalog_query=catalog_query))
+                    await self._python_build_profile(tenant_id, run_id) if catalog_page is None else catalog_page)
                 return observation
             except ProjectInspectionError as error:
                 raise RuntimeCapabilityError(str(error)) from None
@@ -508,13 +520,20 @@ class RuntimeCapabilityGateway:
                 raise RuntimeCapabilityError("project.verify takes no arguments")
             if self._project_verification is None or not self._project_executor_configured:
                 raise RuntimeCapabilityError("project execution backend is unavailable")
-            self._project_delivery_receipts.pop((tenant_id, run_id), None)
-            self._generated_delivery_bindings.pop((tenant_id, run_id), None)
+            key = (tenant_id, run_id)
+            self._project_delivery_receipts.pop(key, None)
+            self._generated_delivery_bindings.pop(key, None)
+            self._live_original_verifications.pop(key, None)
             try:
                 result = await self._project_verification.verify(
                     tenant_id=tenant_id, run_id=run_id, actor=actor, action_key=idempotency_key,
                 )
                 self._cache_project_verification(tenant_id, run_id, result)
+                if (not self._durable_project_verification
+                        and self._project_verification.original_receipt_binding(*key) is not None):
+                    self._live_original_verifications[key] = (
+                        actor, idempotency_key, _freeze_object(result, name="live project verification"),
+                    )
                 return result
             except (PythonGeneratedRecipeApprovalRequired, PythonMetadataPreparationApprovalRequired):
                 raise
@@ -536,16 +555,18 @@ class RuntimeCapabilityGateway:
             idempotency_key=idempotency_key,
         )
 
-    def _cache_project_verification(
-        self, tenant_id: UUID, run_id: UUID, result: Mapping[str, JsonValue],
-    ) -> None:
+    @staticmethod
+    def _project_verification_identity(result: Mapping[str, JsonValue]) -> tuple[str, str]:
         receipt = cast(Mapping[str, JsonValue], result["verification"])
         receipt_digest = hashlib.sha256(json.dumps(
             receipt, default=dict, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
         ).encode("ascii")).hexdigest()
-        self._project_delivery_receipts[(tenant_id, run_id)] = (
-            cast(str, receipt["source_sha256"]), receipt_digest,
-        )
+        return cast(str, receipt["source_sha256"]), receipt_digest
+
+    def _cache_project_verification(
+        self, tenant_id: UUID, run_id: UUID, result: Mapping[str, JsonValue],
+    ) -> None:
+        self._project_delivery_receipts[(tenant_id, run_id)] = self._project_verification_identity(result)
         generated_binding = result.get('generated_project_acceptance')
         if isinstance(generated_binding, Mapping):
             self._generated_delivery_bindings[(tenant_id, run_id)] = generated_binding
@@ -555,11 +576,25 @@ class RuntimeCapabilityGateway:
     async def restore_project_verification(
         self, *, tenant_id: UUID, run_id: UUID, actor: str, action_key: str,
     ) -> Mapping[str, JsonValue]:
-        self._project_delivery_receipts.pop((tenant_id, run_id), None)
-        self._generated_delivery_bindings.pop((tenant_id, run_id), None)
         if self._project_verification is None:
             raise RuntimeCapabilityError("project verification scope is unavailable")
+        key = (tenant_id, run_id)
         try:
+            if not self._durable_project_verification:
+                cached = self._live_original_verifications.get(key)
+                if cached is None or cached[:2] != (actor, action_key):
+                    raise ProjectVerificationError("current project verification proof is unavailable")
+                proof = cached[2]
+                source = await self._project_verification.require_current_receipt(*key)
+                identity = self._project_verification_identity(proof)
+                if (source != identity[0]
+                        or self._live_original_verifications.get(key) is not cached
+                        or self._project_delivery_receipts.get(key) != identity
+                        or self._project_verification.original_receipt_binding(*key) != proof["original_check_contract"]):
+                    raise ProjectVerificationError("current project verification proof does not match")
+                return proof
+            self._project_delivery_receipts.pop(key, None)
+            self._generated_delivery_bindings.pop(key, None)
             result = await self._project_verification.restore(
                 tenant_id=tenant_id, run_id=run_id, actor=actor, action_key=action_key,
             )
@@ -666,12 +701,12 @@ class RuntimeCapabilityGateway:
                       else await PythonProjectProfileSandbox().inspect(invocation, expected_source_sha256=source))
         except (ValueError, OSError, RuntimeError, TimeoutError):
             if catalog_query is not None:
-                raise ProjectInspectionError('python catalog unavailable') from None
+                raise PythonCatalogQueryInvalid('python catalog unavailable') from None
             await recheck_resolution()
             return {'status': 'unavailable', 'readiness': 'not_probed', **resolution}
         if not result.ok or result.profile is None:
             if catalog_query is not None:
-                raise ProjectInspectionError('python catalog unavailable')
+                raise PythonCatalogQueryInvalid('python catalog unavailable')
             await recheck_resolution()
             return {'status': 'unavailable', 'readiness': 'not_probed', 'reason': result.error, **resolution}
         await recheck_resolution()
@@ -1093,6 +1128,7 @@ class RuntimeCapabilityGateway:
         delivery_receipt = self._project_delivery_receipts.get((tenant_id, run_id))
         generated_binding = self._generated_delivery_bindings.get((tenant_id, run_id))
         python_product: Mapping[str, JsonValue] | None = None
+        lockfile: NodeLockfile | None = None
         if (self._project_executor_configured and self._project_verification is not None
             and (original_contract is not None or delivery_receipt is not None or any(
                 item.path in {"package.json", "pyproject.toml"} for item in files
@@ -1100,6 +1136,7 @@ class RuntimeCapabilityGateway:
             try:
                 verified_source = await self._project_verification.require_current_receipt(tenant_id, run_id)
                 python_product = await self._project_verification.require_current_python_product(tenant_id, run_id)
+                lockfile = self._project_verification._node_lockfiles.get((tenant_id, run_id))
             except ProjectVerificationError as error:
                 if generated_binding is not None:
                     self._project_delivery_receipts.pop((tenant_id, run_id), None)
@@ -1120,9 +1157,11 @@ class RuntimeCapabilityGateway:
                 filename=filename,
                 verified_source_sha256=verified_source,
                 python_product=python_product,
+                lockfile=lockfile,
+                omit_runtime_manifest=arguments.get("omit_runtime_manifest") is True,
             ))
             try:
-                metadata, files = await asyncio.shield(packaging)
+                metadata, files, archive_inventory = await asyncio.shield(packaging)
             except asyncio.CancelledError:
                 # A cancelled waiter cannot stop a disk writer. Drain it before
                 # removing this unpublished artifact; never leak a late product.
@@ -1134,19 +1173,20 @@ class RuntimeCapabilityGateway:
                     except Exception:  # noqa: BLE001 - preserve cancellation after draining the writer.
                         break
                 if not packaging.cancelled() and packaging.exception() is None:
-                    abandoned, _ = packaging.result()
+                    abandoned, _, _ = packaging.result()
                     generated_store.resolve_for(tenant_id, run_id, artifact_id,
                                                 abandoned.storage_key).unlink(missing_ok=True)
                 raise
         except (OSError, ValueError, ProjectVerificationError) as error:
             raise RuntimeCapabilityError(str(error)) from None
-        if generated_binding is not None or python_product is not None:
+        if generated_binding is not None or python_product is not None or lockfile is not None:
             try:
                 assert self._project_verification is not None
                 current_source = await self._project_verification.require_current_receipt(tenant_id, run_id)
                 current_product = await self._project_verification.require_current_python_product(tenant_id, run_id)
                 if (current_source != verified_source
                         or current_product != python_product
+                        or self._project_verification._node_lockfiles.get((tenant_id, run_id)) != lockfile
                         or self._project_delivery_receipts.get((tenant_id, run_id)) != delivery_receipt
                         or self._generated_delivery_bindings.get((tenant_id, run_id)) != generated_binding):
                     raise ProjectVerificationError('project verification required before delivery')
@@ -1177,6 +1217,8 @@ class RuntimeCapabilityGateway:
             cast(Mapping[str, JsonValue], item.to_public_dict()) for item in files
         )
         result["bundle_download_url"] = store.bundle_download_url(project_id, session_id)
+        if archive_inventory:
+            result["archive_inventory"] = archive_inventory
         if python_product is not None:
             descriptor = python_product["descriptor"]
             if not isinstance(descriptor, Mapping):
@@ -1209,8 +1251,12 @@ class RuntimeCapabilityGateway:
         filename: str,
         verified_source_sha256: str | None = None,
         python_product: Mapping[str, JsonValue] | None = None,
-    ) -> tuple[GeneratedFileMetadata, tuple[ProjectWorkspaceFile, ...]]:
+        lockfile: NodeLockfile | None = None,
+        omit_runtime_manifest: bool = False,
+    ) -> tuple[GeneratedFileMetadata, tuple[ProjectWorkspaceFile, ...], Mapping[str, JsonValue]]:
         bundle = store.create_session_zip(tenant_id, project_id, session_id)
+        files = bundle.files
+        inventory: dict[str, JsonValue] = {}
         try:
             if verified_source_sha256 is not None:
                 hashes: dict[str, str] = {}
@@ -1228,6 +1274,27 @@ class RuntimeCapabilityGateway:
                 ).encode("ascii")).hexdigest()
                 if bundled != verified_source_sha256:
                     raise ValueError("bundle does not match verified source")
+            if omit_runtime_manifest and any(item.path == "DELIVERY_MANIFEST.json" for item in files):
+                files = tuple(item for item in files if item.path != "DELIVERY_MANIFEST.json")
+                if not files:
+                    raise ValueError("workspace has no files to deliver")
+                # Check the full workspace against its receipt before removing delivery metadata.
+                with tempfile.NamedTemporaryFile(suffix=".zip", dir=bundle.path.parent, delete=False) as temporary:
+                    filtered = Path(temporary.name)
+                try:
+                    with zipfile.ZipFile(bundle.path) as source, zipfile.ZipFile(filtered, "w") as target:
+                        for entry in source.infolist():
+                            if entry.filename != "DELIVERY_MANIFEST.json":
+                                with source.open(entry) as member, target.open(entry, "w") as destination:
+                                    shutil.copyfileobj(member, destination)
+                    filtered.replace(bundle.path)
+                finally:
+                    filtered.unlink(missing_ok=True)
+            if lockfile is not None:
+                if verified_source_sha256 is None or python_product is not None:
+                    raise ValueError('npm lockfile requires current Node verification')
+                lockfile.append_to(bundle.path, max_file_bytes=store._max_file_bytes,
+                    max_bundle_bytes=store._max_bundle_bytes, max_bundle_files=store._max_bundle_files)
             if python_product is not None:
                 if verified_source_sha256 is None:
                     raise ValueError("Python product requires current verification")
@@ -1240,6 +1307,21 @@ class RuntimeCapabilityGateway:
                         max_file_bytes=store._max_file_bytes,
                         max_bundle_bytes=store._max_bundle_bytes,
                         max_bundle_files=store._max_bundle_files)
+            if verified_source_sha256 is not None:
+                with zipfile.ZipFile(bundle.path) as archive:
+                    names = sorted(archive.namelist())
+                members: list[JsonValue] = []
+                remaining_bytes = 2_000
+                for path in names[:24]:
+                    if (path_bytes := len(path.encode())) > remaining_bytes:
+                        break
+                    remaining_bytes -= path_bytes
+                    members.append({"path": path, **({"source_sha256": hashes[path]} if path in hashes else {})})
+                inventory = {"member_count": len(names), "members": tuple(members),
+                             "complete": len(members) == len(names)}
+                if lockfile is not None:
+                    inventory["npm_lock"] = {"path": "package-lock.json", "sha256": lockfile.sha256,
+                                             "origin": "verified_npm_install"}
             metadata = generated_store.store_path(
                 tenant_id=tenant_id,
                 run_id=run_id,
@@ -1256,7 +1338,7 @@ class RuntimeCapabilityGateway:
                 bundle.path.parent.rmdir()
             except OSError:
                 pass
-        return metadata, bundle.files
+        return metadata, files, inventory
 
     async def _original_project_contract(
         self, tenant_id: UUID, run_id: UUID,
@@ -1953,7 +2035,11 @@ def _builtin_input_schema(
             "additionalProperties": False,
             "properties": {
                 "title": {"type": "string", "minLength": 1, "maxLength": 200},
-                "filename": {"type": "string", "minLength": 1, "maxLength": 200},
+                "filename": {"type": "string", "minLength": 1, "maxLength": 200,
+                    "description": "For a custom UTC timestamp name, end with {utc_timestamp}.zip. "
+                    "Example: project-{utc_timestamp}.zip. The server adds the actual timestamp."},
+                "omit_runtime_manifest": {"type": "boolean",
+                    "description": "Omit the runtime's DELIVERY_MANIFEST.json from the ZIP."},
                 "presentation": {
                     "type": "string",
                     "enum": ("step_detail", "final_attachment"),
