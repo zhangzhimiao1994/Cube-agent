@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
 from dataclasses import replace
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -14,11 +14,26 @@ from agent_hub.harness.types import HarnessToolCallRequest, HarnessToolCallResul
 from agent_hub.models.gateway import GatewayCompletion
 from agent_hub.models.types import ModelRequest
 from agent_hub.runs.approval_checkpoint import checkpoint_waits_for_approval
-from agent_hub.runtime.autogen.adapter import AutoGenDiscussionRuntime, _DiscussionDurability
+from agent_hub.runtime.artifacts import ArtifactReference
+from agent_hub.runtime.autogen.adapter import (
+    AutoGenDiscussionRuntime,
+    _DiscussionControl,
+    _DiscussionDurability,
+)
+from agent_hub.runtime.autogen.engineering_delivery import _json_footprint
 from agent_hub.runtime.autogen.model_rejection import RejectedModelRecord
-from agent_hub.runtime.contracts import EventKind, JsonValue, RunEvent, RuntimeCheckpoint
+from agent_hub.runtime.autogen.termination import DiscussionUsage
+from agent_hub.runtime.contracts import (
+    Artifact,
+    EventKind,
+    JsonValue,
+    RunEvent,
+    RuntimeCheckpoint,
+    _mutable_json,
+)
 from tests.unit.runtime.autogen.test_engineering_actions import action_context, inspection
 from tests.unit.runtime.autogen.test_engineering_completion import Capabilities, plan
+from tests.unit.runtime.autogen.test_engineering_delivery import append_result
 from tests.unit.runtime.autogen.test_native_action_runtime import ScopedModel
 
 
@@ -268,3 +283,107 @@ async def test_approved_verification_can_cold_resume_again_without_replaying_too
     assert anchor.source_ids
     assert set(anchor.source_ids) <= {str(item.id) for item in retained if item.type == "text"
                                      and waiting_registry.get(str(item.id)) == item.content_sha256}
+
+
+@pytest.mark.parametrize("missing_text", [False, True], ids=["intact-transcript", "missing-transcript"])
+async def test_cold_selector_can_compact_transcript_at_the_metadata_limit(missing_text: bool) -> None:
+    context = action_context()
+    context = context.model_copy(update={"token_budget": 4096, "timeout_seconds": 60.0, "routing_decision": {
+        **context.routing_decision,
+        "engineering_final_report_version": 1,
+        "engineering_tool_correction_version": 1,
+        "engineering_checkpoint_ack_version": 1,
+        "engineering_progress_budget_version": 1,
+    }})
+    configured = plan()
+    engineer = replace(configured.participants[0], allowed_tools=(
+        *configured.participants[0].allowed_tools, "project.inspect",
+    ))
+    reviewer = configured.participants[1]
+    configured = replace(configured, participants=(engineer, reviewer, replace(reviewer, id="tester")),
+                         max_turns=120, token_budget=4096, wall_time_seconds=60)
+    backend = Capabilities()
+    initial = AutoGenDiscussionRuntime(ScopedModel(), configured, capability_gateway=backend)
+    tools: list[dict[str, JsonValue]] = []
+    artifacts: list[Artifact] = []
+    append_result(tools, artifacts, "project.inspect", inspection(context))
+    for number in range(184):
+        append_result(tools, artifacts, "workspace.read", {
+            "path": f"src/file{number}.ts", "text": "export {};", "truncated": False,
+        })
+    for row in tools:
+        row["replay_safe"] = False
+    texts = tuple(Artifact(id=uuid4(), type="text", producer="engineer", content={"text": f"Prior round {n}"})
+                  for n in range(25))
+    for item in artifacts:
+        await initial._repository.put(context.tenant_id, context.run_id, item)
+    text_writes = {item.id: uuid4() for item in texts}
+    for item in texts:
+        ref = ArtifactReference(item.id, item.content_sha256)
+        await initial._repository.reserve_write(context.tenant_id, context.run_id, ref, write_id=text_writes[item.id])
+        await initial._repository.put(context.tenant_id, context.run_id, item, write_id=text_writes[item.id])
+    usage = DiscussionUsage()
+    control = _DiscussionControl.from_legacy_transcript(configured, context, usage, texts)
+    assert control.observe("reviewer", "Earlier review") is None
+    assert control.observe("tester", "Earlier check") is None
+    initial._discussion_control = control
+    initial._wall_deadline = asyncio.get_running_loop().time() + context.timeout_seconds
+    initial._handoff_context_version = 1
+
+    def checkpoint(model_ledger: tuple[dict[str, JsonValue], ...] = ()) -> RuntimeCheckpoint:
+        return initial._checkpoint(context, next_sequence=1, terminal=False, reason=None,
+                                   artifacts=(*artifacts, *texts), usage=usage, model_ledger=model_ledger,
+                                   tool_ledger=tuple(tools), engineering_tool_prefix=len(tools))
+
+    metadata_headroom = 4096 - _json_footprint(_mutable_json(checkpoint().state))[0]
+    for number in range(metadata_headroom):
+        assert control.observe("engineer", f"Older settled round {number}") is None
+    settled = RuntimeCheckpoint.from_payload(checkpoint().to_payload())
+    assert _json_footprint(_mutable_json(settled.state))[0] == 4096
+    assert len(cast(Mapping[str, JsonValue], settled.state["artifact_registry"])) == 210
+    original_texts = tuple(item for item in await initial._hydrate_checkpoint(settled, context) if item.type == "text")
+    assert len(original_texts) == 25
+    legacy_intent = checkpoint(({"status": "running", "request_hash": "a" * 64},))
+    assert len(cast(Mapping[str, JsonValue], legacy_intent.state["artifact_registry"])) == 207
+
+    model = ScopedModel()
+    runtime = AutoGenDiscussionRuntime(model, configured, capability_gateway=backend,
+                                       artifact_repository=initial._repository)
+    await runtime.restore_checkpoint(settled)
+    saved: RuntimeCheckpoint | None = None
+    failure: str | None = None
+    restored_context = context.model_copy(update={"checkpoint": settled})
+    async with aclosing(cast(AsyncGenerator[RunEvent, None], runtime.run(restored_context))) as stream:
+        async with asyncio.timeout(8):
+            async for event in stream:
+                if saved is not None:
+                    break  # Acknowledge the selector intent checkpoint before stopping the live stream.
+                if event.kind is EventKind.RUNTIME_FAILED:
+                    failure = event.reason
+                    break
+                current = event.checkpoint
+                if current is not None and current.state.get("discussion_turn_base") is not None:
+                    saved = RuntimeCheckpoint.from_payload(current.to_payload())
+    assert saved is not None, failure
+    registry = cast(Mapping[str, JsonValue], saved.state["artifact_registry"])
+    recovered_artifacts = await runtime._hydrate_checkpoint(saved, context)
+    anchor = next(item for item in recovered_artifacts if item.type == "discussion_turn_base")
+    assert anchor.source_ids == tuple(str(item.id) for item in original_texts)
+    assert anchor.content["transcript_digests"] == tuple(item.content_sha256 for item in original_texts)
+    dropped = [item for item in original_texts if str(item.id) not in registry]
+    assert dropped
+    assert _json_footprint(_mutable_json(saved.state))[0] <= 4096
+    if missing_text:
+        item = dropped[0]
+        assert await initial._repository.abort_write(context.tenant_id, context.run_id,
+            ArtifactReference(item.id, item.content_sha256), write_id=text_writes[item.id])
+
+    unused = ScopedModel()
+    cold = AutoGenDiscussionRuntime(unused, configured, capability_gateway=backend,
+                                    artifact_repository=initial._repository)
+    await cold.restore_checkpoint(saved)
+    async with asyncio.timeout(8):
+        events = [event async for event in cold.run(context.model_copy(update={"checkpoint": saved}))]
+    expected = "discussion turn base is invalid" if missing_text else "model_outcome_uncertain"
+    assert events[-1].kind is EventKind.RUNTIME_FAILED and events[-1].reason == expected
+    assert not unused.requests and not backend.calls

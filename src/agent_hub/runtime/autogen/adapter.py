@@ -4267,6 +4267,7 @@ class AutoGenDiscussionRuntime:
                                       source_ids=tuple(str(item.id) for item in handoff_transcript), content={
                         "base": value, "sha256": digest, "turns": base_termination._turns,
                         "votes": tuple(sorted(base_termination._votes)),
+                        "transcript_digests": tuple(item.content_sha256 for item in handoff_transcript),
                     })
                 except (TypeError, ValueError):
                     # Unsupported or oversized state cannot supply a cold-replay anchor.
@@ -4423,15 +4424,15 @@ class AutoGenDiscussionRuntime:
                         raise ToolOutcomeUncertain("capability outcome is uncertain")
                     content = turn_base.content
                     try:
-                        texts = {str(item.id): item for item in message_artifacts}
-                        handoff_transcript = tuple(texts[item_id] for item_id in turn_base.source_ids)
+                        handoff_transcript = await self._turn_base_transcript(context, turn_base, message_artifacts)
                         source_task = self._task_text(context, handoff_transcript)
                         saved_task, state = open_discussion_turn_base(
                             content["base"], expected_binding=turn_binding(source_task, durability.engineering_tool_prefix),
                             expected_sha256=cast(str, content["sha256"]),
                         )
                         turns, votes = content["turns"], content["votes"]
-                        if (set(content) != {"base", "sha256", "turns", "votes"} or saved_task != source_task
+                        fields = {"base", "sha256", "turns", "votes"}
+                        if (not fields <= set(content) <= fields | {"transcript_digests"} or saved_task != source_task
                                 or type(turns) is not int or turns <= 0 or not isinstance(votes, tuple)
                                 or any(not isinstance(vote, str) or vote not in {"user", *tracked_roles}
                                        for vote in votes)):
@@ -4970,6 +4971,30 @@ class AutoGenDiscussionRuntime:
             self._wall_budget = None
             self._repair_phase = None
 
+    async def _turn_base_transcript(
+        self, context: TaskContext, turn_base: Artifact, retained_text: Sequence[Artifact],
+    ) -> tuple[Artifact, ...]:
+        if "transcript_digests" not in turn_base.content:
+            # Older anchors depended on the checkpoint retaining all of these texts.
+            by_id = {str(item.id): item for item in retained_text}
+            return tuple(by_id[item_id] for item_id in turn_base.source_ids)
+        digests = turn_base.content["transcript_digests"]
+        if (not isinstance(digests, tuple) or len(digests) != len(turn_base.source_ids)
+                or any(not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+                       for digest in digests)):
+            raise ValueError("discussion turn transcript references are invalid")
+        references = tuple(ArtifactReference(UUID(item_id), digest) for item_id, digest in
+                           zip(turn_base.source_ids, cast(tuple[str, ...], digests), strict=True))
+        if not references:
+            return ()
+        texts = await self._repository.get_many(context.tenant_id, context.run_id, references)
+        if len(texts) != len(references) or any(
+            text.type != "text" or text.id != ref.id or text.content_sha256 != ref.sha256
+            or text.recompute_content_sha256() != ref.sha256 for text, ref in zip(texts, references, strict=True)
+        ):
+            raise ValueError("discussion turn transcript is invalid")
+        return texts
+
     def _fit_handoff_request(
         self, request: ModelRequest, context: TaskContext, transcript: tuple[Artifact, ...] = (), *,
         tool_names: Mapping[str, str] | None = None, durability: _DiscussionDurability | None = None,
@@ -5364,7 +5389,8 @@ class AutoGenDiscussionRuntime:
                             if isinstance(entry.get("artifact_id"), str)}
             if turn_base is not None:
                 required_ids.add(str(turn_base.id))
-                required_ids.update(turn_base.source_ids)
+                if "transcript_digests" not in turn_base.content:
+                    required_ids.update(turn_base.source_ids)
                 artifacts = (*artifacts, turn_base)
             if (type(context.routing_decision.get(FINAL_REPORT_POLICY)) is int
                     and context.routing_decision.get(FINAL_REPORT_POLICY) == 1):
