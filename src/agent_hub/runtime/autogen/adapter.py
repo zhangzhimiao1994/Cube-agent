@@ -106,6 +106,12 @@ from agent_hub.runtime.autogen.delivery_report import (
     engineering_report_metadata,
     engineering_report_valid,
 )
+from agent_hub.runtime.autogen.discussion_turn_base import (
+    DiscussionTurnBinding,
+    discussion_turn_is_settled,
+    open_discussion_turn_base,
+    seal_discussion_turn_base,
+)
 from agent_hub.runtime.autogen.engineering_continuation import (
     ENGINEERING_CONTINUATION_POLICY,
     draft_action,
@@ -201,6 +207,7 @@ _RUNTIME_TYPE = "autogen"
 _RUNTIME_VERSION = "2"
 _LEGACY_RUNTIME_VERSION = "1"
 _AUTOGEN_VERSION = "0.7.5"
+_TURN_BASE = "discussion_turn_base"
 _DEFAULT_MESSAGE_SOFT_LIMIT = 128
 _ABSOLUTE_MESSAGE_SAFETY_LIMIT = 1_024
 _SEEN_OUTPUT_FINGERPRINT_LIMIT = 96
@@ -3649,6 +3656,8 @@ class AutoGenDiscussionRuntime:
 
         wall_expired = asyncio.Event()
         wall_handle: asyncio.TimerHandle | None = None
+        turn_base: Artifact | None = None
+        turn_base_stored = False
         try:
             if reports and (FINAL_REPORT_ACTOR in allowed_tools or not isinstance(report_model, str)
                             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", report_model) is None):
@@ -3664,8 +3673,10 @@ class AutoGenDiscussionRuntime:
                 hydrated = await self._hydrate_checkpoint(restored, context)
                 message_artifacts = [artifact for artifact in hydrated if artifact.type == "text"]
                 ledger_artifacts = tuple(
-                    artifact for artifact in hydrated if artifact.type != "text"
+                    artifact for artifact in hydrated if artifact.type not in {"text", _TURN_BASE}
                 )
+                turn_base = next((artifact for artifact in hydrated if artifact.type == _TURN_BASE), None)
+                turn_base_stored = turn_base is not None
                 sequence = cast(int, restored.state["next_sequence"])
                 rejected_rows = [(index, entry) for index, entry in enumerate(
                     self._restored_ledger(restored, "model_ledger")) if entry.get("status") == "rejected"]
@@ -3788,6 +3799,9 @@ class AutoGenDiscussionRuntime:
                 model_entries: tuple[_LedgerEntry, ...],
                 tool_entries: tuple[_LedgerEntry, ...],
             ) -> None:
+                nonlocal turn_base_stored
+                anchor = turn_base if model_entries and durability is not None and durability.approval_batch is None else None
+
                 def build(next_sequence: int) -> RuntimeCheckpoint:
                     return self._checkpoint(
                         context,
@@ -3800,12 +3814,22 @@ class AutoGenDiscussionRuntime:
                         tool_ledger=tool_entries,
                         engineering_tool_prefix=(durability.engineering_tool_prefix if durability is not None else 0),
                         approval_batch=durability.approval_batch if durability is not None else None,
+                        turn_base=anchor,
                     )
 
-                if publications is not None:
-                    await publications.publish(build)
-                else:
-                    self._last_checkpoint = build(sequence)
+                write_id = await self._store_artifact(context, anchor) if anchor is not None and not turn_base_stored else None
+                try:
+                    if publications is not None:
+                        await publications.publish(build)
+                    else:
+                        self._last_checkpoint = build(sequence)
+                except BaseException:
+                    if write_id is not None:
+                        await self._abort_artifact_write(context, write_id)
+                    raise
+                if write_id is not None:
+                    self._pending_artifact_writes.pop(write_id, None)
+                    turn_base_stored = True
 
             async def store_ledger_artifact(artifact: Artifact) -> UUID:
                 return await self._store_artifact(context, artifact)
@@ -4191,6 +4215,64 @@ class AutoGenDiscussionRuntime:
                     system_message=FINAL_REPORT_PROMPT,
                 ))
             framework_runtime = SingleThreadedAgentRuntime(tracer_provider=NoOpTracerProvider())
+            turn_scope = (actions and reports and checkpoint_ack and not pretool_replanning
+                          and not engineering_continuation_selected(context)
+                          and not {"generated_project_contract_version", "generated_project_preparation"}
+                          .intersection(context.routing_decision)
+                          and self._repair_phase is None and not project_repair_selected(context))
+            stable_turns = turn_scope and (restored is None or turn_base is not None)
+            if turn_base is not None and not stable_turns:
+                raise RuntimeExecutionError("discussion turn base is incompatible")
+            source_task = self._task_text(context) if stable_turns else ""
+            tracked_roles = (*self.participant_ids, FINAL_REPORT_ACTOR)
+            resumed_turn = turn_base is not None
+
+            def turn_binding(tool_prefix: int) -> DiscussionTurnBinding:
+                return DiscussionTurnBinding(
+                    context.tenant_id, context.run_id, self._plan.digest,
+                    hashlib.sha256(source_task.encode()).hexdigest(), _AUTOGEN_VERSION,
+                    tracked_roles, model_cursor=0, tool_cursor=tool_prefix,
+                )
+
+            async def checkpointed_selector(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> str | None:
+                nonlocal resumed_turn, turn_base, turn_base_stored, stable_turns
+                speaker = await continue_writer(messages)
+                if resumed_turn:
+                    resumed_turn = False
+                    return speaker  # Reuse the checkpoint for exactly the restored turn.
+                if not stable_turns or durability is None or handoff_task != source_task:
+                    return speaker
+                if (durability.model_entries or durability._model_cursor != 0
+                        or durability._tool_cursor != durability.engineering_tool_prefix
+                        or durability._tool_cursor != len(durability.tool_entries)):
+                    raise RuntimeExecutionError("discussion turn is not at a committed boundary")
+                thread = tuple(message.dump() for message in messages)
+                broadcasts = tuple(message.dump() for message in messages if isinstance(message, BaseChatMessage))
+                try:
+                    # The application ACK alone does not drain AutoGen's concurrent fan-out.
+                    # While the selector is held here, no next participant can mutate its buffer.
+                    while True:
+                        snapshot = await team.save_state()
+                        if discussion_turn_is_settled(snapshot, participants=tracked_roles,
+                                manager_thread=thread, broadcasts=broadcasts):
+                            break
+                        await asyncio.sleep(0.001)
+                    value, digest = seal_discussion_turn_base(
+                        binding=turn_binding(durability.engineering_tool_prefix),
+                        owned_task=source_task, team_state=snapshot,
+                    )
+                    anchor = Artifact(id=uuid4(), type=_TURN_BASE, producer="agent_hub", content={
+                        "base": value, "sha256": digest, "turns": base_termination._turns,
+                        "votes": tuple(sorted(base_termination._votes)),
+                    })
+                except (TypeError, ValueError):
+                    # Unsupported or oversized state cannot supply a cold-replay anchor.
+                    # Keep the live turn on the existing path with exact legacy replay checks.
+                    stable_turns, turn_base = False, None
+                    return speaker
+                turn_base, turn_base_stored = anchor, False
+                return speaker
+
             team_options: dict[str, Any] = {}
             if engineering:
                 team_options["selector_prompt"] = (
@@ -4200,7 +4282,7 @@ class AutoGenDiscussionRuntime:
                     "do not treat [COMPLETE] or consensus text as delivery. Return only one speaker name."
                 )
             if continuation or checkpoint_ack or reports or pretool_replanning:
-                team_options["selector_func"] = continue_writer
+                team_options["selector_func"] = checkpointed_selector if stable_turns else continue_writer
             if delivery_review:
                 team_options["selector_func"] = select_review
             if reports:
@@ -4280,6 +4362,9 @@ class AutoGenDiscussionRuntime:
                          durability.engineering_tool_prefix) = previous
                         raise
                 pending = _pending_approval_call(durability, participant_models) if restored is not None else None
+                if (restored is not None and turn_scope and pending is None and turn_base is None
+                        and message_artifacts and durability.model_entries):
+                    raise RuntimeExecutionError("discussion turn base is unavailable")
                 if pending is not None:
                     actor, calls, cursor = pending
                     participant = next((item for item in self._plan.participants if item.id == actor), None)
@@ -4325,8 +4410,35 @@ class AutoGenDiscussionRuntime:
                             expected_artifact_sha256=cast(str, phase['failure_artifact_sha256']),
                             validated_feedback=feedback)
                 handoff_task = task
+                if turn_base is not None:
+                    if pending is not None or durability.repair_phase is not None:
+                        raise RuntimeExecutionError("discussion turn base cannot cross an approval or repair")
+                    if any(row.get("status") not in {"succeeded", "failed"}
+                           for row in durability.tool_entries[durability.engineering_tool_prefix:]):
+                        raise ToolOutcomeUncertain("capability outcome is uncertain")
+                    content = turn_base.content
+                    try:
+                        saved_task, state = open_discussion_turn_base(
+                            content["base"], expected_binding=turn_binding(durability.engineering_tool_prefix),
+                            expected_sha256=cast(str, content["sha256"]),
+                        )
+                        turns, votes = content["turns"], content["votes"]
+                        if (set(content) != {"base", "sha256", "turns", "votes"} or saved_task != source_task
+                                or type(turns) is not int or turns <= 0 or not isinstance(votes, tuple)
+                                or any(not isinstance(vote, str) or vote not in {"user", *tracked_roles}
+                                       for vote in votes)):
+                            raise ValueError("invalid discussion turn control")
+                        await team.load_state(state)
+                    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                        raise RuntimeExecutionError("discussion turn base is invalid") from None
+                    base_termination._turns = turns
+                    base_termination._votes = set(cast(tuple[str, ...], votes))
+                    handoff_transcript, handoff_task = (), saved_task
+                    # The final message in a restored completed round was already published.
+                    if durability.engineering_tool_prefix or turns > 1:
+                        round_published.set()
                 child_stream = team.run_stream(
-                    task=task,
+                    task=None if turn_base is not None else task,
                     cancellation_token=self._cancel_token,
                 )
                 try:
@@ -5193,6 +5305,7 @@ class AutoGenDiscussionRuntime:
         tool_ledger: tuple[_LedgerEntry, ...] = (),
         engineering_tool_prefix: int = 0,
         approval_batch: Mapping[str, JsonValue] | None = None,
+        turn_base: Artifact | None = None,
     ) -> RuntimeCheckpoint:
         discussion_control = self._discussion_control
         if discussion_control is None:
@@ -5240,6 +5353,9 @@ class AutoGenDiscussionRuntime:
         if engineering:
             required_ids = {entry.get("artifact_id") for entry in (*model_ledger, *tool_ledger)
                             if isinstance(entry.get("artifact_id"), str)}
+            if turn_base is not None:
+                required_ids.add(str(turn_base.id))
+                artifacts = (*artifacts, turn_base)
             if (type(context.routing_decision.get(FINAL_REPORT_POLICY)) is int
                     and context.routing_decision.get(FINAL_REPORT_POLICY) == 1):
                 required_ids.update(str(item.id) for item in artifacts
@@ -5270,6 +5386,8 @@ class AutoGenDiscussionRuntime:
             "model_ledger": model_ledger,
             "tool_ledger": tool_ledger,
             **({'approval_batch': approval_batch} if approval_batch is not None else {}),
+            **({_TURN_BASE: {"schema_version": 1, "artifact_id": str(turn_base.id)}}
+               if turn_base is not None else {}),
             **({PROJECT_REPAIR_PHASE: self._repair_phase} if self._repair_phase is not None else {}),
             **({"engineering_tool_prefix": engineering_tool_prefix} if engineering else {}),
             **({"engineering_action_version": 1} if engineering
@@ -5374,7 +5492,7 @@ class AutoGenDiscussionRuntime:
              ENGINEERING_CONTINUATION_POLICY, _CHECKPOINT_ACK_POLICY, FINAL_REPORT_POLICY, TOOL_CORRECTION_POLICY,
              "engineering_progress_budget_version", _SOFT_ADMISSION_POLICY, DIAGNOSTIC_POLICY,
              DIAGNOSTIC_WATERMARK, 'approval_batch', PROJECT_REPAIR_PHASE, _HANDOFF_CONTEXT_POLICY,
-             _HYBRID_REVIEW_POLICY}
+             _HYBRID_REVIEW_POLICY, _TURN_BASE}
             if checkpoint.runtime_version == _RUNTIME_VERSION
             else set()
         )
@@ -5395,6 +5513,18 @@ class AutoGenDiscussionRuntime:
         engineering = not delivery_review and engineering_delivery_required(
             context, {participant.id: participant.allowed_tools for participant in self._plan.participants},
         )
+        if _TURN_BASE in state:
+            anchor = state[_TURN_BASE]
+            registry = state["artifact_registry"]
+            if (not engineering or state.get("engineering_action_version") != 1
+                    or state.get(FINAL_REPORT_POLICY) != 1 or state.get(_CHECKPOINT_ACK_POLICY) != 1
+                    or state.get("terminal") is not False or not state["model_ledger"]
+                    or any(key in state for key in (PROJECT_REPAIR_PHASE, "approval_batch", ENGINEERING_CONTINUATION_POLICY))
+                    or not isinstance(anchor, Mapping) or set(anchor) != {"schema_version", "artifact_id"}
+                    or type(anchor["schema_version"]) is not int or anchor["schema_version"] != 1
+                    or not isinstance(anchor["artifact_id"], str) or not isinstance(registry, Mapping)
+                    or anchor["artifact_id"] not in registry):
+                raise RuntimeExecutionError("discussion turn base reference is invalid")
         if "engineering_tool_prefix" in state and not engineering:
             raise RuntimeExecutionError("runtime checkpoint is incompatible")
         action_version = context.routing_decision.get("engineering_action_version")
@@ -5571,13 +5701,19 @@ class AutoGenDiscussionRuntime:
         participants = set(self.participant_ids)
         report_enabled = (type(checkpoint.state.get(FINAL_REPORT_POLICY)) is int
                           and checkpoint.state.get(FINAL_REPORT_POLICY) == 1)
+        anchor = checkpoint.state.get(_TURN_BASE)
+        anchor_id = anchor.get("artifact_id") if isinstance(anchor, Mapping) else None
+        if tuple(str(artifact.id) for artifact in artifacts if artifact.type == _TURN_BASE) != (
+            () if anchor_id is None else (anchor_id,)
+        ):
+            raise RuntimeExecutionError("discussion turn base artifact is unavailable")
         if any(
-            artifact.type not in {"text", "model_result", "tool_result"}
+            artifact.type not in {"text", "model_result", "tool_result", _TURN_BASE}
             or (artifact.type in {"text", "tool_result"} and artifact.producer not in participants
                 and not (report_enabled and artifact.type == "text"
                          and artifact.producer == FINAL_REPORT_ACTOR
                          and artifact.content.get("presentation") == "final_answer"))
-            or (artifact.type == "model_result" and artifact.producer != "agent_hub")
+            or (artifact.type in {"model_result", _TURN_BASE} and artifact.producer != "agent_hub")
             or artifact.content_sha256 != registry[str(artifact.id)]
             or artifact.recompute_content_sha256() != artifact.content_sha256
             for artifact in artifacts

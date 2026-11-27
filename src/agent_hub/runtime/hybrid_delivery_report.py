@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from uuid import UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_hub.models.gateway import ConservativeTokenEstimator
 from agent_hub.models.types import ModelRequest
 from agent_hub.runtime import direct_delivery_report
 from agent_hub.runtime.contracts import Artifact, JsonValue, TaskContext
 from agent_hub.runtime.crew.delivery_report import final_evidence
+from agent_hub.runtime.original_project_progress import original_contract_binding_matches
+from agent_hub.runtime.python_project_history import HISTORY_KEY, python_history_selected
 
 POLICY = "engineering_hybrid_report_version"
 INPUT = "hybrid_delivery_report_input"
@@ -63,15 +65,36 @@ def review_context_id(run_id: UUID, report_id: UUID) -> UUID:
 
 
 def _original_review_evidence(
-    context: TaskContext, inventory: Mapping[str, JsonValue],
+    context: TaskContext, inventory: Mapping[str, JsonValue], *,
+    bundle: Mapping[str, JsonValue], checked: Mapping[str, JsonValue],
 ) -> tuple[Artifact | None, dict[str, JsonValue]]:
-    observations = tuple(item for item in context.artifacts
-                         if item.type == "original_project_observation"
-                         and item.producer == "original_project_preparer"
-                         and item.content_sha256 == item.recompute_content_sha256())
-    if len(observations) != 1:
+    binding = bundle.get("original_check_contract")
+    source = bundle.get("verification_source_sha256")
+    checked_binding = checked.get("original_check_contract")
+    if (not isinstance(binding, Mapping) or type(binding.get("schema_version")) is not int
+            or not isinstance(checked_binding, Mapping) or type(checked_binding.get("schema_version")) is not int
+            or not isinstance(source, str) or checked_binding != binding
+            or not original_contract_binding_matches(context, bundle, source)):
         return None, {}
-    original = observations[0]
+    if python_history_selected(context):
+        from agent_hub.runs.python_preparation import validate_python_preparation
+
+        try:
+            validate_python_preparation(context)
+        except RuntimeError:
+            return None, {}
+        original_id = uuid5(NAMESPACE_URL, f"original-project:{context.tenant_id}:{context.run_id}:"
+                            f"{binding['baseline_observation_sha256']}")
+        history = context.routing_decision.get(HISTORY_KEY)
+        if not isinstance(history, Mapping) or history.get("artifact_id") != str(original_id):
+            return None, {}
+        original = next((item for item in context.artifacts if item.id == original_id), None)
+    else:
+        from agent_hub.runtime.crew.adapter import _authorized_original_project_observation
+
+        original = _authorized_original_project_observation(context, context.artifacts)
+    if original is None:
+        return None, {}
     observation = original.content.get("observation")
     if not isinstance(observation, Mapping) or observation.get("status") not in ("passed", "failed"):
         return None, {}
@@ -139,10 +162,13 @@ def review_context(
             "Review the built archive and verification. The final user-facing summary and download link are "
             "published after this review and do not need to exist yet."
         )
-        original, observations = _original_review_evidence(context, inventory)
-        projected.update(observations)
-        if original is not None:
-            upstream = (*required, original)
+        checked = next((item.content.get("result") for item in required
+                        if item.type == "tool_result" and item.content.get("tool_name") == "project.verify"), None)
+        if isinstance(checked, Mapping):
+            original, observations = _original_review_evidence(context, inventory, bundle=verified, checked=checked)
+            projected.update(observations)
+            if original is not None:
+                upstream = (*required, original)
     handoff = Artifact(
         id=review_context_id(context.run_id, report.id),
         type=REVIEW_CONTEXT,

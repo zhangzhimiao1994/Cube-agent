@@ -1217,8 +1217,6 @@ class RuntimeCapabilityGateway:
             cast(Mapping[str, JsonValue], item.to_public_dict()) for item in files
         )
         result["bundle_download_url"] = store.bundle_download_url(project_id, session_id)
-        if archive_inventory:
-            result["archive_inventory"] = archive_inventory
         if python_product is not None:
             descriptor = python_product["descriptor"]
             if not isinstance(descriptor, Mapping):
@@ -1236,6 +1234,18 @@ class RuntimeCapabilityGateway:
                 binding = self._project_verification.original_receipt_binding(tenant_id, run_id)
                 if binding is not None:
                     result['original_check_contract'] = binding
+        if archive_inventory:
+            # Optional review facts must fit beside the full, replayable receipt.
+            from agent_hub.harness.types import _bounded_result_payload
+
+            with_inventory = {**result, "archive_inventory": archive_inventory}
+            try:
+                _, truncated = _bounded_result_payload(with_inventory)
+            except ValueError:
+                pass  # Adding the inventory can also cross the Harness structural limit.
+            else:
+                if not truncated:
+                    return with_inventory
         return result
 
     @staticmethod
