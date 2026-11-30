@@ -5115,7 +5115,8 @@ def _project_delivery_assessment(message: str) -> dict[str, object] | None:
         scale = "large"
 
     preview_excluded = re.search(
-        r"(?:不需要|不必|无需|不用|不要|不做|不提供|不生成|不启动)\s*"
+        r"(?:^|[。；.!?！？;\n])\s*不启动\s*网页\s*或\s*预览服务\s*(?:[、，。；,.!?！?;]|$)"
+        r"|(?:不需要|不必|无需|不用|不要|不做|不提供|不生成|不启动)\s*"
         r"(?:(?:提供|生成|制作|开启|启动|打开)\s*)?(?:任何\s*)?"
         r"(?:网页|网站|前端|(?:(?:网页|网站)\s*)?预览(?:链接|服务)?)\s*(?:[、，。；,.!?！?;]|$)"
         r"|\b(?:no|without|skip|omit|do not\s+(?:need|include|start|provide))\s+"
