@@ -6,9 +6,11 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, fields
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Protocol, cast
@@ -327,7 +329,35 @@ def _secret_pins(value: object, tenant: UUID) -> Mapping[str, str]:
     return MappingProxyType(result)
 
 
+_policy_parser: ContextVar[Callable[[bytes], InstallationPolicy] | None] = ContextVar(
+    "qualification_policy_parser", default=None
+)
+
+
+@contextmanager
+def reuse_policy_parsing() -> Iterator[None]:
+    """Reuse immutable parse results during one maintenance invocation.
+
+    Namespace reads and expected digests are still checked before each parse.
+    The cache key is the complete policy bytes, including its inventory.
+    """
+    cache = lru_cache(maxsize=12)(_parse_policy)
+    token = _policy_parser.set(cache)
+    try:
+        yield
+    finally:
+        _policy_parser.reset(token)
+        cache.cache_clear()
+
+
 def parse_policy(raw: bytes) -> InstallationPolicy:
+    parser = _policy_parser.get()
+    if parser is None or type(raw) is not bytes or len(raw) > 8 * 1024 * 1024:
+        return _parse_policy(raw)
+    return parser(raw)
+
+
+def _parse_policy(raw: bytes) -> InstallationPolicy:
     value = _object(raw, MAX_POLICY_BYTES)
     expected = {
         "version",

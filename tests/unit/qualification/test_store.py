@@ -4,6 +4,9 @@ import importlib
 import json
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -123,6 +126,56 @@ def test_root_policy_not_bound_to_legacy_eighty_minutes() -> None:
     q = api()
     parsed = q.parse_policy(json.dumps(policy()).encode())
     assert parsed.max_lifetime_seconds == 21600 and parsed.catalog_version == 7
+
+
+def test_maintenance_reuses_only_successful_parses_of_identical_policy_bytes() -> None:
+    q = api()
+    original = json.dumps(policy()).encode()
+    changed = json.dumps({**policy(), "catalog_version": 8}).encode()
+    malformed = json.dumps({**policy(), "catalog_version": 0}).encode()
+
+    with q.reuse_policy_parsing():
+        first = q.parse_policy(original)
+        assert q.parse_policy(memoryview(original).tobytes()) is first
+        assert q.parse_policy(changed).catalog_version == 8
+        with pytest.raises(q.QualificationUnavailable):
+            q.parse_policy(malformed)
+        with pytest.raises(q.QualificationUnavailable):
+            q.parse_policy(bytearray(original))
+        with pytest.raises(TypeError):
+            first.dependency_files["new"] = "a" * 64
+
+    assert q.parse_policy(original) is not first
+
+
+def test_cached_installation_still_checks_the_content_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    q = api()
+    raw = json.dumps(policy()).encode()
+    digest = sha256(raw).hexdigest()
+    filenames = {
+        q.INSTALLATION_NAME: 0,
+        f"review-qualification-policy-{digest}.json": 1,
+    }
+    opened = {0: json.dumps({"version": 1, "policy_sha256": digest}).encode(), 1: raw}
+
+    @contextmanager
+    def leaf(namespace: object, name: str, *, maximum: int) -> Iterator[int]:
+        yield filenames[name]
+
+    def read_bytes(fd: int, maximum: int) -> bytes:
+        return opened[fd]
+
+    monkeypatch.setattr(q.RootNamespace, "leaf", leaf)
+    monkeypatch.setattr(q.RootNamespace, "_read_bytes", staticmethod(read_bytes))
+    store = q.RootFileStore()
+
+    with q.reuse_policy_parsing():
+        assert store.installation()[1] == digest
+        opened[1] = json.dumps({**policy(), "catalog_version": 8}).encode()
+        with pytest.raises(q.QualificationUnavailable, match="root_leaf_digest"):
+            store.installation()
 
 
 @pytest.mark.parametrize(

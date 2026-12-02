@@ -24,7 +24,7 @@ from .lifecycle import QualificationUnavailable, _need
 from .maintenance import MaintenanceService
 from .provenance import OriginalChainVerifier, RootProofRepository
 from .publication import RootPublicationIO, harden_root_process
-from .store import RootFileStore, RootNamespace
+from .store import RootFileStore, RootNamespace, reuse_policy_parsing
 
 MAINTENANCE_TIMEOUT_SECONDS = 240
 
@@ -132,7 +132,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':'INERT'}))
         return 0
     try:
-        result = asyncio.run(maintain(recover_only=args.recover_only))
+        with reuse_policy_parsing():
+            result = asyncio.run(maintain(recover_only=args.recover_only))
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':result}))
         return 2 if result == 'HELD_UNKNOWN' else 1 if result == 'FINALIZATION_EXPIRED' else 0
     except Exception:  # noqa: BLE001 - bounded diagnostics only, never traceback/URL/source.
