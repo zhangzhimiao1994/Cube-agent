@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from agent_hub.domain.runs import RunStatus, TaskMode
+from agent_hub.harness.tool_gateway import HarnessToolGateway
 from agent_hub.runs.automatic_project_inputs import maintenance_intent
 from agent_hub.runs.service import RunService
 from agent_hub.runtime.registry import RuntimeRegistry
@@ -15,6 +16,7 @@ from tests.unit.runs.automatic_conversation_input_typed_fixture import (
 )
 from tests.unit.runs.conversation_authenticated_input_typed_fixture import UnexpectedQueue, mutable
 from tests.unit.runs.test_automatic_project_inputs_oct28 import STATE, VERSION, submission
+from tests.unit.runs.test_original_project_preparation import NodeInstallAuthority
 from tests.unit.runs.test_project_input_lifecycle import ObservingRuntime
 
 
@@ -97,7 +99,10 @@ async def test_context_command_observes_original_before_model(
 ) -> None:
     message = '在当前项目中，请修复排序错误，保留全部测试。'
     submitted = submission(message)
-    preparer, repository, _, _, calls, _, _ = await preparation_fixture(tmp_path)
+    preparer, repository, context, _, calls, _, _ = await preparation_fixture(tmp_path)
+    authority = NodeInstallAuthority(context, calls)
+    preparer.authorizer = HarnessToolGateway(authority, policy_gateway=authority)
+    monkeypatch.setattr(repository, 'is_capability_approval_approved', authority.is_approved)
     monkeypatch.setattr('tests.unit.runs.test_terminal_hooks.TENANT_ID', repository.row.tenant_id)
     monkeypatch.setattr('tests.unit.runs.project_auto_repair_typed_fixture.TENANT_ID', repository.row.tenant_id)
     route = mutable(repository.row.routing_decision)
@@ -112,7 +117,7 @@ async def test_context_command_observes_original_before_model(
         project_input_preparer=preparer, worker_id='test-worker')
     result = await service.execute(repository.run_id)
     assert result.status is RunStatus.COMPLETED
-    assert calls == ['authorize', 'execute-original', 'model']
+    assert calls == ['install-policy', 'install-approval', 'authorize', 'execute-original', 'model']
     persisted = mutable(repository.row.routing_decision)
     assert mutable(persisted[STATE])['kind'] == 'original'
     assert mutable(persisted['project_input_preparation'])['phase'] == 'observed'

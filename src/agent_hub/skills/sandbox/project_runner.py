@@ -30,7 +30,8 @@ from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
 _STREAM_LIMIT = 8192
-_REPORT_LIMIT = 262144  # Keep within the project broker's default stdout budget.
+_REPORT_LIMIT = 64 * 1024
+_NPM_LOCK_REPORT_LIMIT = 256 * 1024  # Broker budget includes the base64 lock evidence.
 _NODE_HOME = Path("/opt/agent-hub/node")
 _BWRAP = Path("/usr/bin/bwrap")
 _INSTALL = ("npm", "install", "--ignore-scripts", "--no-audit", "--no-fund")
@@ -914,6 +915,7 @@ def run_project(
 
 
 def _encode_report(report: dict[str, Any]) -> bytes:
+    report_limit = _NPM_LOCK_REPORT_LIMIT if "npm_lockfile" in report else _REPORT_LIMIT
     limit = _STREAM_LIMIT
     while True:
         for check in report["checks"]:
@@ -924,7 +926,7 @@ def _encode_report(report: dict[str, Any]) -> bytes:
         encoded = json.dumps(
             report, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
-        if len(encoded) + 1 < _REPORT_LIMIT:
+        if len(encoded) + 1 < report_limit:
             return encoded
         limit //= 2
         if limit == 0:

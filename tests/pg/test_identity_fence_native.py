@@ -45,7 +45,13 @@ from alembic import command
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = "a" * 64
 ADMIN = "agent_hub_test"
-pytestmark = pytest.mark.integration
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        "AGENT_HUB_DATABASE_URL" not in os.environ,
+        reason="requires the separately provisioned private native PostgreSQL fixture",
+    ),
+]
 
 
 class _PacketDriver(Protocol):

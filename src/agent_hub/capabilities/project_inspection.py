@@ -142,7 +142,8 @@ def python_catalog_projection(
     if query is None and _python_catalog_size(raw) <= _CATALOG_BYTES:
         return raw
     if query is not None and query.catalog_sha256 != profile.catalog_sha256:
-        raise PythonCatalogQueryInvalid('python_catalog_changed')
+        # A stale digest loses the snapshot binding and must fail the read.
+        raise ProjectInspectionError('python_catalog_changed')
     names, offset = ((), 0) if query is None else (query.names, query.offset)
     matches = tuple(wheel for wheel in profile.catalog if not names or wheel.name in names)
     if offset > len(matches):

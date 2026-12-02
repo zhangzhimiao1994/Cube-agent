@@ -50,6 +50,7 @@ def case(tmp_path: Path) -> Iterator[dict[str, Any]]:
     original.mkdir()
     for name, data in {
         "package.json": b'{"scripts":{"build":"node build.js","test":"node --test"}}',
+        "package-lock.json": b'{"lockfileVersion":3,"packages":{"":{}}}',
         ".npmrc": b"ignore-scripts=false\n",
         "tests/original.test.js": b"original assertion; not executed on host",
         "src/app.js": b"original implementation",
@@ -61,7 +62,7 @@ def case(tmp_path: Path) -> Iterator[dict[str, Any]]:
     shutil.copytree(original, candidate)
     (candidate / "src/app.js").write_bytes(b"repaired by workspace API before verification")
     protected = {name: hashlib.sha256(b"f\0" + (original / name).read_bytes()).hexdigest()
-                 for name in ("package.json", ".npmrc", "tests/original.test.js")}
+                 for name in ("package.json", "package-lock.json", ".npmrc", "tests/original.test.js")}
     payload = {
         "schema_version": 1, "tenant_id": "10000000-0000-4000-8000-000000000001",
         "run_id": "10000000-0000-4000-8000-000000000002", "project_id": "project-a",
@@ -210,20 +211,21 @@ def test_opt_in_binds_all_five_launches_and_independent_native_report(
 ) -> None:
     calls = native_launch_boundary(runner, monkeypatch)
     report = invoke(runner, case)
-    assert report["status"] == "passed"
+    assert report["status"] == "passed", report.get("reason")
     assert report["original_check_contract"] == {
         "schema_version": 1, "contract_sha256": case["sha"], "protected_sha256": case["protected_sha"],
     }
     assert type(report["original_check_contract"]["schema_version"]) is int
     assert case["sha"] != hashlib.sha256(case["contract"].read_bytes()).hexdigest()
     assert report["source_sha256"] == digest_files(case["input"])
+    assert "npm_lockfile" not in report
     assert len(calls) == 5 and not case["work"].exists()
     assert [check["status"] for check in report["checks"]] == ["passed"] * 3
     assert all("--unshare-net" in command[:command.index("--")] for command in calls[:2] + calls[3:])
     install = calls[2]
     assert "--unshare-net" not in install[:install.index("--")]
     assert "NPM_CONFIG_ENGINE_STRICT" in install
-    assert install[-5:] == ("install", "--ignore-scripts", "--no-audit", "--no-fund", '--package-lock=false')
+    assert install[-4:] == ("ci", "--ignore-scripts", "--no-audit", "--no-fund")
     assert "pre-existing node_modules" in install[install.index("--") + 3]
     assert ("--ro-bind", "/dev/null", "/workspace/.npmrc") in tuple(
         install[index:index + 3] for index in range(len(install) - 2)
@@ -422,10 +424,11 @@ def test_runner_real_mount_context_keeps_sealed_fds_until_reap_and_then_closes(
             else:
                 assert stat.S_ISDIR(os.fstat(fd).st_mode)
                 output_fds.append(fd)
-        assert len(source_fds) == 4 and len(output_fds) == 3
+        assert len(source_fds) == 5 and len(output_fds) == 3
         separator = command.index("--")
         prefix = command[:separator]
-        assert prefix.count("--ro-bind-data") == 4
+        assert prefix.count("--ro-bind-data") == 5
+        assert "/workspace/package-lock.json" in prefix
         assert "--remount-ro" in prefix
         assert prefix.count("--bind") == 3
         assert {prefix[index + 1] for index, value in enumerate(prefix) if value == "--bind"} == {

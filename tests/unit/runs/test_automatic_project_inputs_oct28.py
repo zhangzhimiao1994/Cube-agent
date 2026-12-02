@@ -45,6 +45,7 @@ from tests.unit.runs.conversation_authenticated_input_typed_fixture import (
 from tests.unit.runs.project_auto_repair_typed_fixture import RepairRepository
 from tests.unit.runs.test_conversation_mode import ConversationMetadataRepository
 from tests.unit.runs.test_harness_decision import ACTOR_ID, TENANT_ID, RecordingQueue
+from tests.unit.runs.test_original_project_preparation import NodeInstallAuthority
 
 VERSION = 'automatic_project_input_version'
 STATE = 'automatic_project_input_selection'
@@ -287,7 +288,10 @@ async def test_actual_worker_selects_and_observes_original_before_model(tmp_path
         preparation_fixture as setup,
     )
     from tests.unit.runs.test_project_input_lifecycle import ObservingRuntime
-    preparer, repository, _, _, calls, _, _ = await setup(tmp_path)
+    preparer, repository, context, _, calls, _, _ = await setup(tmp_path)
+    authority = NodeInstallAuthority(context, calls)
+    preparer.authorizer = HarnessToolGateway(authority, policy_gateway=authority)
+    monkeypatch.setattr(repository, 'is_capability_approval_approved', authority.is_approved)
     monkeypatch.setattr('tests.unit.runs.test_terminal_hooks.TENANT_ID', repository.row.tenant_id)
     monkeypatch.setattr('tests.unit.runs.project_auto_repair_typed_fixture.TENANT_ID', repository.row.tenant_id)
     route = mutable(repository.row.routing_decision)
@@ -301,7 +305,7 @@ async def test_actual_worker_selects_and_observes_original_before_model(tmp_path
         project_input_preparer=preparer, worker_id='test-worker')
     result = await service.execute(repository.run_id)
     assert result.status is RunStatus.COMPLETED
-    assert calls == ['authorize', 'execute-original', 'model']
+    assert calls == ['install-policy', 'install-approval', 'authorize', 'execute-original', 'model']
     assert mutable(mutable(repository.row.routing_decision)[STATE])['kind'] == 'original'
     assert mutable(mutable(repository.row.routing_decision)['project_input_preparation'])['phase'] == 'observed'
     assert 'generated_project_contract_version' not in mutable(repository.row.routing_decision)

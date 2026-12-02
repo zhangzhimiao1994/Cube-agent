@@ -218,7 +218,10 @@ async def test_catalog_query_rejects_malformed_or_stale_selection_without_catalo
     result = await case.inspect({'python_catalog': {'catalog_sha256': case.profile.catalog_sha256, **defect}})
     assert result.truncated is False
     if defect == {'catalog_sha256': '0' * 64}:
-        assert result.status == 'failed'  # Stale catalog CAS is not a pure parser rejection.
+        assert result.status == 'failed'
+        assert result.failure_reason == 'python_catalog_changed'
+        assert not result.payload
+        assert len(case.broker_calls) == 1  # The scoped broker was read before rejecting the stale digest.
     else:
         assert result.status == 'succeeded'  # Only the rejection observation was delivered.
         assert result.payload['status'] == 'rejected'

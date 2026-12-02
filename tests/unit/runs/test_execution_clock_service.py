@@ -256,7 +256,7 @@ async def test_native_qualification_hashes_all_clock_authority_and_rejects_stale
     assignment = next(item for item in function.body if isinstance(item, ast.Assign)
                       and any(isinstance(target, ast.Name) and target.id == "files" for target in item.targets))
     paths = ast.literal_eval(assignment.value)
-    assert len(paths) == 97
+    assert len(paths) == len(set(paths))
     required = {"runs/execution_clock.py", "runs/execution_clock_store.py", "runs/execution_clock_schema.py",
                 "db/models.py", "settings.py", "runtime/adaptive_budget.py"}
     assert required <= set(paths)

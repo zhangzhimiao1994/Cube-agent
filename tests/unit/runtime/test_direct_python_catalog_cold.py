@@ -186,10 +186,12 @@ async def test_catalog_digest_change_while_awaiting_read_cannot_refresh_or_deliv
 ) -> None:
     case = ColdCatalog(tmp_path, monkeypatch)
     original, checkpoint = await case.pause()
+    inspected_scopes: list[PythonProjectProfileScope] = []
 
     async def changed_profile(_self: PythonProjectProfileSandbox, invocation: ProjectInvocation) -> PythonProjectProfileResponse:
-        return PythonProjectProfileResponse(ok=True,
-            scope=PythonProjectProfileScope.for_invocation(invocation),
+        scope = PythonProjectProfileScope.for_invocation(invocation)
+        inspected_scopes.append(scope)
+        return PythonProjectProfileResponse(ok=True, scope=scope,
             profile=profile().model_copy(update={"catalog_sha256": "d" * 64}))
 
     monkeypatch.setattr(PythonProjectProfileSandbox, "inspect", changed_profile)
@@ -201,6 +203,9 @@ async def test_catalog_digest_change_while_awaiting_read_cannot_refresh_or_deliv
     assert len(original.requests) == 1 and not cold_model.requests
     assert [call["name"] for call in case.calls] == ["project.inspect"]
     assert mapping(mapping(case.calls[0]["arguments"])["python_catalog"])["catalog_sha256"] == DIGEST
+    assert [(scope.tenant_id, scope.run_id) for scope in inspected_scopes] == [
+        (case.fixture.db.row.tenant_id, case.fixture.db.row.id),
+    ]
     assert not case.fixture.executor.calls
     assert not (case.fixture.root / project_path() / "README.md").exists()
     assert not list((tmp_path / "generated").rglob("*.zip"))

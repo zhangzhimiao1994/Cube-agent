@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -430,16 +431,28 @@ def test_missing_runtime_never_falls_back_to_path(
     assert report["runtime"] == {"node": "", "npm": ""}
 
 
-def test_report_serialization_is_bounded_even_for_json_escaped_output(runner: Any) -> None:
+@pytest.mark.parametrize("with_lock", [False, True])
+def test_report_serialization_is_bounded_even_for_json_escaped_output(
+    runner: Any, with_lock: bool,
+) -> None:
     report = runner._empty_report()
     for check in report["checks"]:
         check["stdout"] = "\x00" * 8192
         check["stderr"] = "\x01" * 8192
+    if with_lock:
+        raw = b'{"lockfileVersion":3,"packages":{"":{}}}'.ljust(128 * 1024)
+        report.update(status="passed", npm_lockfile={
+            "schema_version": 1,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "data_base64": base64.b64encode(raw).decode("ascii"),
+        })
     encoded = runner._encode_report(report)
-    assert len(encoded) < 65536
+    assert len(encoded) + 1 < (262144 if with_lock else 65536)
     payload = json.loads(encoded)
     assert len(payload["checks"]) == 3
     assert all(len(c["stdout"].encode()) <= 8192 for c in payload["checks"])
+    if with_lock:
+        assert payload["npm_lockfile"] == report["npm_lockfile"]
 
 
 def test_isolated_cli_reports_blocked_without_loading_project_python(
@@ -634,7 +647,7 @@ g['_backend_reason'] = lambda sandbox: None
 def probe(sandbox, work, deadline, runtime):
     runtime.update(node='v22.18.0', npm='10.9.3')
 g['_probe_runtime'] = probe
-g['_phase_command'] = lambda *args: [sys.executable, '-I', '-c',
+g['_phase_command'] = lambda *args, **kwargs: [sys.executable, '-I', '-c',
     "import sys; print('{\"status\":\"passed\"}'); sys.exit(9)"]
 raise SystemExit(m['main'](sys.argv[2:]))
 """
@@ -750,7 +763,7 @@ def cleanup(*args):
     raise OSError('private-sentinel-cleanup')
 g['_probe_runtime'] = probe
 g['_cleanup_work'] = cleanup
-g['_phase_command'] = lambda *args: [sys.executable, '-I', '-c', 'pass']
+g['_phase_command'] = lambda *args, **kwargs: [sys.executable, '-I', '-c', 'pass']
 raise SystemExit(m['main'](sys.argv[2:]))
 """
     result = subprocess.run(

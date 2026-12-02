@@ -57,12 +57,26 @@ async def test_exact_source_and_measured_product_share_one_downloadable_zip(
         assert not list((tmp_path / "artifacts").rglob("*.zip"))
     else:
         artifact_id = uuid4()
-        metadata, _ = RuntimeCapabilityGateway._bundle_workspace(store=workspace, generated_store=files,
-            tenant_id=inv.tenant_id, run_id=inv.run_id, project_id=inv.project_id,
-            session_id=inv.session_id, artifact_id=artifact_id, filename="project.zip",
-            verified_source_sha256=source, python_product=ref)
-        with zipfile.ZipFile(files.resolve_for(inv.tenant_id, inv.run_id, artifact_id, metadata.storage_key)) as archive:
-            assert archive.namelist() == ["README.md", "dist/" + product.filename]
-            assert archive.read("dist/" + product.filename) == b"wheel"
+        metadata, source_files, inventory = RuntimeCapabilityGateway._bundle_workspace(
+            store=workspace, generated_store=files, tenant_id=inv.tenant_id, run_id=inv.run_id,
+            project_id=inv.project_id, session_id=inv.session_id, artifact_id=artifact_id, filename="project.zip",
+            verified_source_sha256=source, python_product=ref,
+        )
+        product_path = "dist/" + product.filename
+        assert [file.path for file in source_files] == ["README.md"]
+        assert inventory == {
+            "member_count": 2,
+            "members": ({"path": "README.md", "source_sha256": fingerprints["README.md"]}, {"path": product_path}),
+            "complete": True,
+        }
+        archive_path = files.resolve_for(inv.tenant_id, inv.run_id, artifact_id, metadata.storage_key)
+        with zipfile.ZipFile(archive_path) as archive:
+            assert archive.namelist() == ["README.md", product_path]
+            wheel = archive.read(product_path)
+            assert len(wheel) == product.size
+            assert hashlib.sha256(wheel).hexdigest() == product.sha256
             assert archive.read("README.md") == content
+        archive_bytes = archive_path.read_bytes()
+        assert metadata.size_bytes == len(archive_bytes)
+        assert metadata.sha256 == hashlib.sha256(archive_bytes).hexdigest()
     assert [f.path for f in workspace.list_files(inv.tenant_id, inv.project_id, inv.session_id)] == ["README.md"]

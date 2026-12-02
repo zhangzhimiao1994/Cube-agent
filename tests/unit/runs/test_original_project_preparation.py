@@ -4,21 +4,25 @@ import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
-from uuid import uuid4
+from typing import Any, Never, cast
+from uuid import UUID, uuid4
 
 import pytest
 
 from agent_hub.auth.models import Role
+from agent_hub.capabilities.approvals import fingerprint_capability_request
+from agent_hub.capabilities.gateway import CapabilityResult, CapabilityStatus
 from agent_hub.capabilities.project_baselines import ProjectBaselineStore
 from agent_hub.capabilities.project_verification import (
+    PROJECT_VERIFY_RESOURCE,
     ProjectVerificationError,
     ProjectVerificationService,
     _validate_report,
+    original_project_admission_key,
 )
+from agent_hub.capabilities.types import CapabilityRequest
 from agent_hub.domain.runs import TaskMode
 from agent_hub.harness.tool_gateway import HarnessToolGateway
-from agent_hub.harness.types import HarnessToolCallResult
 from agent_hub.runs.repository import RunRepository
 from agent_hub.runtime.contracts import JsonValue, TaskContext
 from agent_hub.skills.sandbox.project import ProjectInvocation
@@ -26,15 +30,55 @@ from tests.unit.capabilities.test_project_baselines import source_tree
 from tests.unit.runs.test_terminal_hooks import ExecutableFakeRepository, FakeTransaction
 
 
-class Authorizer:
-    def __init__(self, calls: list[str], *, allowed: bool = True) -> None:
-        self.calls, self.allowed = calls, allowed
+class NodeInstallAuthority:
+    """Offline policy, approval ledger, and discovery for one exact Node install."""
 
-    async def authorize(self, tenant_id: Any, request: Any, **kwargs: Any) -> HarnessToolCallResult:
+    def __init__(
+        self, context: TaskContext, calls: list[str], *, allowed: bool = True, approved: bool = True,
+    ) -> None:
+        assert context.actor_id is not None and context.actor_role is Role.OPERATOR
+        self.calls, self.allowed = calls, allowed
+        self.request = CapabilityRequest(
+            tenant_id=context.tenant_id, user_id=context.actor_id, run_id=context.run_id,
+            agent_id='main_agent', capability='command', operation='run',
+            resource=PROJECT_VERIFY_RESOURCE, arguments={},
+            idempotency_key=original_project_admission_key(context.run_id),
+        )
+        self.approved_fingerprint = fingerprint_capability_request(self.request) if approved else None
+
+    async def invoke(self, request: CapabilityRequest, *, role: Role) -> CapabilityResult:
+        self.calls.append('install-policy')
+        assert request == self.request and role is Role.OPERATOR
+        return CapabilityResult(CapabilityStatus.ALLOWED, request.run_id)
+
+    async def authorize_static(self, request: CapabilityRequest, *, role: Role) -> CapabilityResult:
         self.calls.append('authorize')
-        return HarnessToolCallResult(call_id=request.call_id, tool_name=request.tool_name,
-            status='succeeded' if self.allowed else 'failed',
-            payload={'authorized': self.allowed}, failure_reason=None if self.allowed else 'denied')
+        assert request == self.request and role is Role.OPERATOR
+        status = CapabilityStatus.ALLOWED if self.allowed else CapabilityStatus.DENIED
+        return CapabilityResult(status, request.run_id)
+
+    async def is_approved(
+        self, tenant_id: UUID, run_id: UUID, fingerprint: str, *, tool_origin: str = 'builtin',
+    ) -> bool:
+        self.calls.append('install-approval')
+        return (tenant_id, run_id, fingerprint, tool_origin) == (
+            self.request.tenant_id, self.request.run_id, self.approved_fingerprint, 'builtin',
+        )
+
+    def is_available(self, tenant_id: UUID, name: str) -> bool:
+        return tenant_id == self.request.tenant_id and name == 'project.verify'
+
+    async def execute(self, **kwargs: object) -> Never:
+        raise AssertionError('static preparation cannot execute a harness tool')
+
+
+class NodePreparationRepository(ExecutableFakeRepository):
+    authority: NodeInstallAuthority
+
+    async def is_capability_approval_approved(
+        self, tenant_id: UUID, run_id: UUID, approval_fingerprint: str, *, tool_origin: str = 'builtin',
+    ) -> bool:
+        return await self.authority.is_approved(tenant_id, run_id, approval_fingerprint, tool_origin=tool_origin)
 
 
 class Observer:
@@ -69,12 +113,14 @@ class Observer:
                     'protected_sha256': loaded.contract.protected_sha256}}
 
 
-async def setup(tmp_path: Path, *, allowed: bool = True):  # type: ignore[no-untyped-def]
+async def setup(  # type: ignore[no-untyped-def]
+    tmp_path: Path, *, allowed: bool = True, approved: bool = True,
+):
     from agent_hub.runs.project_inputs import OriginalProjectPreparer
 
     root = tmp_path / 'workspaces'
     invocation, _ = source_tree(root)
-    repository = ExecutableFakeRepository(routing_decision={
+    repository = NodePreparationRepository(routing_decision={
         'project_id': invocation.project_id, 'workspace_session_id': invocation.session_id,
         'sandbox_profile': 'workspace_write', 'execution_backend': 'systemd',
         'requested_permissions': ['workspace.read', 'workspace.write', 'command.run'],
@@ -93,9 +139,10 @@ async def setup(tmp_path: Path, *, allowed: bool = True):  # type: ignore[no-unt
         mode=TaskMode.DISPATCH, request=repository.row.request,
         routing_decision=cast(Mapping[str, JsonValue], repository.row.routing_decision))
     calls: list[str] = []
+    authority = repository.authority = NodeInstallAuthority(context, calls, allowed=allowed, approved=approved)
     observer = Observer(calls, root, invocation)
     preparer = OriginalProjectPreparer(root=root, repository=cast(RunRepository, repository),
-        authorizer=cast(HarnessToolGateway, Authorizer(calls, allowed=allowed)),
+        authorizer=HarnessToolGateway(authority, policy_gateway=authority),
         verifier=cast(ProjectVerificationService, observer))
     return preparer, repository, context, observer, calls, root, invocation
 
@@ -104,7 +151,7 @@ async def test_preparation_captures_before_execution_and_reloads_without_replay(
     preparer, repository, context, observer, calls, root, invocation = await setup(tmp_path)
     prepared = await preparer(context)
     state = repository.row.routing_decision['project_input_preparation']
-    assert calls == ['authorize', 'execute-original']
+    assert calls == ['install-policy', 'install-approval', 'authorize', 'execute-original']
     assert state['phase'] == 'observed'
     assert prepared.routing_decision['project_input_preparation']['phase'] == 'observed'
     assert prepared.artifacts
@@ -119,7 +166,16 @@ async def test_missing_authority_does_not_execute_original_commands(tmp_path: Pa
     preparer, repository, context, observer, calls, _, _ = await setup(tmp_path, allowed=False)
     with pytest.raises(RuntimeError, match='authorization'):
         await preparer(context)
-    assert calls == ['authorize']
+    assert calls == ['install-policy', 'install-approval', 'authorize']
+    assert observer.count == 0
+    assert repository.row.routing_decision['project_input_preparation']['phase'] == 'captured'
+
+
+async def test_allowed_policy_without_exact_install_approval_keeps_capture(tmp_path: Path) -> None:
+    preparer, repository, context, observer, calls, _, _ = await setup(tmp_path, approved=False)
+    with pytest.raises(RuntimeError, match='authorization'):
+        await preparer(context)
+    assert calls == ['install-policy', 'install-approval']
     assert observer.count == 0
     assert repository.row.routing_decision['project_input_preparation']['phase'] == 'captured'
 

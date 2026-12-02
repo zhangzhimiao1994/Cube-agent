@@ -19,7 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_hub.db.models import SecretRow
-from agent_hub.qualification.mutation import identity_mutation
+from agent_hub.qualification.mutation import identity_change_guard
 
 _DOMAIN_SEPARATOR = b"agent-hub-secret-v1"
 _FINGERPRINT_KEY_LABEL = _DOMAIN_SEPARATOR + b"\x00fingerprint-key"
@@ -302,18 +302,19 @@ class SecretService:
         self._cipher = cipher
         self._repository = repository or SecretRepository()
 
-    @identity_mutation
     async def create_or_get(
         self, tenant_id: UUID, actor_id: UUID | None, plaintext: str
     ) -> SecretReference:
-        sealed = self._try_seal_for_storage(tenant_id, plaintext)
-        del plaintext
+        try:
+            sealed = self._try_seal_for_storage(tenant_id, plaintext)
+        finally:
+            del plaintext
         if isinstance(sealed, str):
             validation_message = sealed
             del sealed
             _raise_secret_validation_error(validation_message)
         try:
-            async with self._session_factory() as session, session.begin():
+            async with identity_change_guard(), self._session_factory() as session, session.begin():
                 secret_id = await self._repository.create_or_get_id(
                     session,
                     tenant_id=tenant_id,
@@ -323,7 +324,8 @@ class SecretService:
             return SecretReference(tenant_id=tenant_id, secret_id=secret_id)
         except SQLAlchemyError:
             pass
-        del sealed
+        finally:
+            del sealed
         _raise_secret_persistence_error()
 
     def _try_seal_for_storage(

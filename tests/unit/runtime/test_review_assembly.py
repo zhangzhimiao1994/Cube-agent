@@ -1595,7 +1595,13 @@ def evidence_document(f: AssemblyFixture) -> dict[str, object]:
     }
 
 
-async def test_installable_server_evidence_loader_is_used_by_real_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_real_builder_requires_root_installed_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_hub.qualification.installed import InstalledEvidenceSource
+    from agent_hub.qualification.lifecycle import QualificationUnavailable
+    from agent_hub.qualification.store import InstallationPolicy, RootFileStore
+
     a = review_assembly
     f = await fixture(tmp_path, contracts=False)
     document = evidence_document(f)
@@ -1604,6 +1610,15 @@ async def test_installable_server_evidence_loader_is_used_by_real_builder(tmp_pa
     path.write_bytes(body)
     monkeypatch.setenv("AGENT_HUB_REVIEW_EVIDENCE_FILE", str(path))
     monkeypatch.setenv("AGENT_HUB_REVIEW_EVIDENCE_SHA256", hashlib.sha256(body).hexdigest())
+    reads: list[RootFileStore] = []
+
+    def no_installation(store: RootFileStore) -> tuple[InstallationPolicy, str]:
+        reads.append(store)
+        raise QualificationUnavailable("test_missing_root_installation")
+
+    monkeypatch.setattr(RootFileStore, "effective_installation", no_installation)
+    source = InstalledEvidenceSource()
+    monkeypatch.setattr("agent_hub.qualification.installed.installed_source", lambda: source)
     broker = a.build_review_broker(
         config_service=f.config_service,
         config_getter=f.broker.current_config,
@@ -1612,10 +1627,9 @@ async def test_installable_server_evidence_loader_is_used_by_real_builder(tmp_pa
         secret_service=f.secrets,
         redis_client=object(),
     )
-    assert (await broker.readiness(f.s.task.tenant_id)).status == "ready"
-    path.write_text("{}", encoding="utf-8")
     readiness = await broker.readiness(f.s.task.tenant_id)
     assert readiness.status == "not_ready" and readiness.reason_code == "evidence_invalid"
+    assert reads
 
 
 @pytest.mark.parametrize(

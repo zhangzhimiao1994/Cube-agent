@@ -80,7 +80,17 @@ def _workspace_tool_manifest_items(
                 "additionalProperties": False,
                 "properties": {
                     "title": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "filename": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "filename": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "For a custom UTC timestamp name, end with {utc_timestamp}.zip. "
+                        "Example: project-{utc_timestamp}.zip. The server adds the actual timestamp.",
+                    },
+                    "omit_runtime_manifest": {
+                        "type": "boolean",
+                        "description": "Omit the runtime's DELIVERY_MANIFEST.json from the ZIP.",
+                    },
                     "presentation": {
                         "type": "string",
                         "enum": ("step_detail", "final_attachment"),
