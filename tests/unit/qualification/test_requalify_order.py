@@ -841,9 +841,9 @@ async def test_actual_caller_finishes_sameop_after_native_busy_quiet_and_readonl
         _, claim = IssuanceLedger(world.io, max_lifetime_seconds=21600)._head()
         observation_time = claim.valid_until - timedelta(seconds=45)
 
-        class WallClock(datetime):
-            @classmethod
-            def now(cls, tz: tzinfo | None = None) -> datetime:
+        class WallClock:
+            @staticmethod
+            def now(tz: tzinfo | None = None) -> datetime:
                 return observation_time
 
         with monkeypatch.context() as scoped:

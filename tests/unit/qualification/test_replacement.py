@@ -18,6 +18,7 @@ import agent_hub.qualification.replacement as replacement_module
 from agent_hub.qualification import replacement_io
 from agent_hub.qualification.lifecycle import QualificationUnavailable
 from agent_hub.qualification.replacement import (
+    MAX_INTENT_BYTES,
     DurableReplacement,
     ReplacementIntent,
     ReplacementRejected,
@@ -78,7 +79,7 @@ def test_root_inventory_reads_all_records_under_one_directory(
         assert adapter.read_records() == tuple(sorted(records.items()))
     assert frames == [19]
     assert reads == [
-        (19, name, replacement_io.MAX_INTENT_BYTES) for name in sorted(records)
+        (19, name, MAX_INTENT_BYTES) for name in sorted(records)
     ]
 
 

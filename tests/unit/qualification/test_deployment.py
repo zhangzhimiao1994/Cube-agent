@@ -7,14 +7,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_hub.qualification import deployment
+from agent_hub.qualification import deployment, store
 from agent_hub.qualification.lifecycle import QualificationUnavailable, _canonical, _object
 
 
 def test_prepare_lock_layout_sets_mode_under_private_umask(monkeypatch: pytest.MonkeyPatch) -> None:
     gid = 10001
     parent_fd, directory_fd = 10, 11
-    directory_name = deployment.CONTROL_DIRECTORY.name
+    directory_name = store.CONTROL_DIRECTORY.name
     directory_mode: int | None = None
     directory_gid = 0
     lock_fds = {"issuer.lock": 12, "identity.lock": 13}
@@ -70,7 +70,7 @@ def test_prepare_lock_layout_sets_mode_under_private_umask(monkeypatch: pytest.M
 
     def namespace(path: object) -> SimpleNamespace:
         return SimpleNamespace(
-            held=lambda: nullcontext(directory_fd if path == deployment.CONTROL_DIRECTORY else parent_fd),
+            held=lambda: nullcontext(directory_fd if path == store.CONTROL_DIRECTORY else parent_fd),
             read=lambda name, *, maximum: locks[lock_fds[name]],
         )
 

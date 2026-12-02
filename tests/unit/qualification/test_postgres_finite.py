@@ -233,7 +233,7 @@ async def test_finalizer_retains_ownership_when_spawn_finishes_at_deadline(
     markers: list[str] = []
     writes: list[bytes] = []
     observer = ProcessModel()
-    session = SessionModel(PipeModel(writes, []))
+    session = cast(asyncio.subprocess.Process, SessionModel(PipeModel(writes, [])))
     observer_live = False
 
     async def spawn(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
@@ -245,7 +245,7 @@ async def test_finalizer_retains_ownership_when_spawn_finishes_at_deadline(
             return cast(asyncio.subprocess.Process, observer)
         assert late_child == 'session'
         elapsed = 5.1
-        return cast(asyncio.subprocess.Process, session)
+        return session
 
     def stop_observer(pid: int, sig: int) -> None:
         nonlocal observer_live

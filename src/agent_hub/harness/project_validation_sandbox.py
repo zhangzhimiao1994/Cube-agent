@@ -243,6 +243,7 @@ def generated_contract_install_command(
     binary = '/opt/validator/node/bin/npm' if _NODE_HOME.is_dir() else '/usr/bin/npm'
     node = '/opt/validator/node/bin/node' if _NODE_HOME.is_dir() else '/usr/bin/node'
     flags = ('--ignore-scripts', '--no-audit', '--no-fund')
+    args: tuple[str, ...]
     if has_lock:
         args = ('ci', *flags)
     elif capture_lock:
