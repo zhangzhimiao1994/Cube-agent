@@ -805,6 +805,24 @@ export type ManagedWorkspaceProjectInput = {
   editable_paths: string[];
 };
 
+const workspaceZipSha256 = z.string().regex(/^[a-f0-9]{64}$/);
+export const WorkspaceSourceZipSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("upload"), attachment_id: z.string().regex(/^att_[a-f0-9]{32}$/), sha256: workspaceZipSha256 }),
+  z.strictObject({ kind: z.literal("generated"), run_id: z.uuid(), artifact_id: z.uuid(), sha256: workspaceZipSha256 }),
+]);
+export type WorkspaceSourceZip = z.infer<typeof WorkspaceSourceZipSchema>;
+
+export const WorkspaceZipIdempotencyKeySchema = z.string().regex(/^[A-Za-z0-9._:-]{1,90}$/);
+const WorkspaceSourceZipImportBodySchema = z.strictObject({
+  project_id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  workspace_session_id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  source: WorkspaceSourceZipSchema,
+});
+const PendingWorkspaceZipImportSchema = z.strictObject({
+  idempotency_key: WorkspaceZipIdempotencyKeySchema,
+  body: WorkspaceSourceZipImportBodySchema,
+}).nullable();
+
 const ConversationQueueItemSchema = z.object({
   id: z.string(),
   conversation_id: z.string(),
@@ -2946,10 +2964,11 @@ export const api = {
       ConversationQueueItemSchema,
     );
   },
-  uploadAttachment(file: File): Promise<AttachmentUpload> {
+  uploadAttachment(file: File, conversationId?: string): Promise<AttachmentUpload> {
     const filename = encodedFilenameHeader(file.name);
+    const query = conversationId ? `?${new URLSearchParams({ conversation_id: conversationId })}` : "";
     return requestBinary(
-      "/api/v1/runs/attachments/upload",
+      `/api/v1/runs/attachments/upload${query}`,
       {
         method: "POST",
         body: file,
@@ -3178,6 +3197,28 @@ export const api = {
       `/api/v1/workspaces/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/files`,
       { method: "GET" },
       WorkspaceFileListSchema,
+    );
+  },
+  pendingConversationSourceZipImport(conversationId: string, projectId: string, sessionId: string, signal?: AbortSignal) {
+    const query = new URLSearchParams({ project_id: projectId, workspace_session_id: sessionId });
+    return request(
+      `/api/v1/admin/conversations/${encodeURIComponent(conversationId)}/workspace/import?${query}`,
+      { method: "GET", signal },
+      PendingWorkspaceZipImportSchema,
+    );
+  },
+  importConversationSourceZip(
+    conversationId: string,
+    payload: z.infer<typeof WorkspaceSourceZipImportBodySchema>,
+    idempotencyKey?: string,
+  ) {
+    const source = payload.source;
+    const key = idempotencyKey ?? (source.kind === "upload"
+      ? `zip-${source.attachment_id}` : `zip-${source.run_id}-${source.artifact_id}`);
+    return request(
+      `/api/v1/admin/conversations/${encodeURIComponent(conversationId)}/workspace/import`,
+      { method: "POST", body: JSON.stringify(payload), headers: { "Idempotency-Key": key } },
+      z.object({ import_id: z.string().uuid(), file_count: z.number().int().positive(), size_bytes: z.number().int().nonnegative() }),
     );
   },
   workspaceDirectories(projectId: string): Promise<WorkspaceDirectoryList> {

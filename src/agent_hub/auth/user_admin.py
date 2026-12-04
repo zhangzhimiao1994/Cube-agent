@@ -16,6 +16,10 @@ from agent_hub.auth.feishu_oauth import (
 from agent_hub.auth.models import AuthenticatedPrincipal, Role, UsernameValidationError
 from agent_hub.auth.passwords import PasswordService
 from agent_hub.db.models import UserRow
+from agent_hub.files.workspace_import import (
+    WORKSPACE_IMPORT_PENDING_ACTOR_CONSTRAINT,
+    WorkspaceBusy,
+)
 
 _USERNAME_PATTERN = re.compile(r"[a-z][a-z0-9_-]{2,63}\Z")
 
@@ -267,6 +271,13 @@ class PersistentUserAdminService:
                     raise LastSuperAdminError("cannot delete last super admin")
             deleted = _managed_user_from_row(row)
             await session.delete(row)
+            try:
+                await session.flush()
+            except IntegrityError as error:
+                driver_error = getattr(error.orig, "__cause__", None)
+                if getattr(driver_error, "constraint_name", None) == WORKSPACE_IMPORT_PENDING_ACTOR_CONSTRAINT:
+                    raise WorkspaceBusy("finish the pending workspace source import before deleting this user") from error
+                raise
             return deleted
 
 

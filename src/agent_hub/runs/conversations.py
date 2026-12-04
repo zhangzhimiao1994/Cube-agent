@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_hub.db.models import ConversationRow
+from agent_hub.files.workspace_import import WORKSPACE_IMPORT_PENDING_SQLSTATE, WorkspaceBusy
 from agent_hub.runs.workspace import workspace_selection
 
 
@@ -157,6 +160,22 @@ class ConversationRepository:
             raise ConversationNotFound(conversation_id)
         return record
 
+    @asynccontextmanager
+    async def lock_import_target(
+        self, tenant_id: UUID, conversation_id: str, project_id: str, session_id: str,
+    ) -> AsyncIterator[AsyncSession]:
+        async with self._session_factory() as session, session.begin():
+            row = await session.scalar(select(ConversationRow).where(
+                ConversationRow.tenant_id == tenant_id,
+                ConversationRow.conversation_id == conversation_id,
+                ConversationRow.project_id == project_id,
+                ConversationRow.workspace_path == session_id,
+                ConversationRow.archived_at.is_(None),
+            ).with_for_update(read=True))
+            if row is None:
+                raise ConversationNotFound(conversation_id)
+            yield session
+
     async def update(
         self,
         *,
@@ -196,7 +215,12 @@ class ConversationRepository:
             if archived is not None:
                 row.archived_at = datetime.now(UTC) if archived else None
             row.updated_at = datetime.now(UTC)
-            await session.flush()
+            try:
+                await session.flush()
+            except DBAPIError as error:
+                if getattr(error.orig, "sqlstate", None) == WORKSPACE_IMPORT_PENDING_SQLSTATE:
+                    raise WorkspaceBusy("finish the pending workspace source import before changing this conversation") from error
+                raise
             await session.refresh(row)
             return _record(row)
 

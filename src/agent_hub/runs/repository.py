@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,6 +17,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Select, and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_hub.auth.models import Role
@@ -38,6 +40,7 @@ from agent_hub.db.models import (
     UserRow,
 )
 from agent_hub.domain.runs import RunStatus, TaskMode
+from agent_hub.files.workspace_import import WORKSPACE_IMPORT_PENDING_SQLSTATE, WorkspaceBusy
 from agent_hub.models.provider_diagnostics import RequestShape
 from agent_hub.runs.approval_checkpoint import checkpoint_waits_for_approval
 from agent_hub.runs.authorization import (
@@ -703,6 +706,15 @@ def _mode_choice_already_applied(
     return "operator_note" not in routing_decision
 
 
+async def _flush_run_admission(session: AsyncSession) -> None:
+    try:
+        await session.flush()
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) == WORKSPACE_IMPORT_PENDING_SQLSTATE:
+            raise WorkspaceBusy("workspace source import is pending") from error
+        raise
+
+
 class RunRepository:
     supports_conversation_capability_approval = True
     """Persist runs and normalized runtime events behind tenant boundaries."""
@@ -773,7 +785,7 @@ class RunRepository:
                 version=1,
             )
             session.add(row)
-            await session.flush()
+            await _flush_run_admission(session)
             if authenticated_input is not None:
                 await _persist_authenticated_input(session, row, authenticated_input)
                 from agent_hub.runs import execution_clock_store as clocks
@@ -811,14 +823,15 @@ class RunRepository:
 
     async def get(
         self, tenant_id: UUID, run_id: UUID, *, actor_id: UUID | None = None,
+        session: AsyncSession | None = None,
     ) -> RunRecord:
-        async with self._session_factory() as session:
-            row = await session.scalar(self._run_select(tenant_id, run_id))
+        async with (self._session_factory() if session is None else nullcontext(session)) as reader:
+            row = await reader.scalar(self._run_select(tenant_id, run_id))
             if row is None:
                 raise RunNotFound("run was not found")
             if actor_id is not None and row.actor_id != actor_id:
                 raise RunNotFound("run was not found")
-            return (await self._read_records(session, (row,)))[0]
+            return (await self._read_records(reader, (row,)))[0]
 
     async def load_same_run_repair_continuity(
         self,
@@ -2169,7 +2182,7 @@ class RunRepository:
                 idempotency_key=f"{tenant_id}:{run_id}:recovery-retry:{version}",
                 payload={"run_id": str(run_id)},
             ))
-            await session.flush()
+            await _flush_run_admission(session)
             return self._record(row)
 
     async def enqueue_existing_run(
@@ -3774,10 +3787,12 @@ class RunRepository:
             ).all()
             return tuple(_public_artifact_payload(dict(row.payload)) for row in rows)
 
-    async def raw_artifacts(self, tenant_id: UUID, run_id: UUID) -> tuple[dict[str, object], ...]:
-        async with self._session_factory() as session:
+    async def raw_artifacts(
+        self, tenant_id: UUID, run_id: UUID, *, session: AsyncSession | None = None,
+    ) -> tuple[dict[str, object], ...]:
+        async with (self._session_factory() if session is None else nullcontext(session)) as reader:
             rows = (
-                await session.scalars(
+                await reader.scalars(
                     select(RunArtifactRow)
                     .where(RunArtifactRow.tenant_id == tenant_id, RunArtifactRow.run_id == run_id)
                     .order_by(RunArtifactRow.created_at, RunArtifactRow.id)

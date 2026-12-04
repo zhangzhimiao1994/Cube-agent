@@ -9,17 +9,20 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agent_hub.api.routers.runs import SubmittedRunResponse
 from agent_hub.app import create_app
 from agent_hub.auth.models import AuthenticatedPrincipal, InvalidCredentials, Role
 from agent_hub.domain.runs import ConversationQueueStatus, RunStatus, TaskMode
+from agent_hub.files.workspace_import import UploadedSourceZip, WorkspaceBusy, read_owned_upload
 from agent_hub.runs.conversation_queue import ConversationQueueConflict, ConversationQueueItem
 from agent_hub.runs.conversations import ConversationArchived
 from agent_hub.runs.repository import CapabilityApprovalSnapshot, RunNotFound
@@ -1136,6 +1139,32 @@ def test_run_submission_rejects_archived_conversation_with_conflict() -> None:
     assert service.submitted == []
 
 
+def test_run_submission_reports_pending_workspace_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, service, _ = _client()
+
+    async def reject_pending_import(_service: StubRunService, **_options: object) -> None:
+        raise WorkspaceBusy("workspace source import is pending")
+
+    monkeypatch.setattr(type(service), "submit", reject_pending_import)
+    response = client.post("/api/v1/runs", headers=bearer(), json={"message": "continue"})
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "workspace_import_pending"
+
+
+def test_run_recovery_reports_pending_workspace_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, service, _ = _client()
+
+    async def reject_pending_import(_service: StubRunService, **_options: object) -> None:
+        raise WorkspaceBusy("workspace source import is pending")
+
+    monkeypatch.setattr(type(service), "retry_recovery", reject_pending_import, raising=False)
+    response = client.post(f"/api/v1/runs/{uuid4()}/retry-recovery", headers=bearer(), json={"version": 1})
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "workspace_import_pending"
+
+
 def test_direct_submission_forwards_selected_model_without_agent_ids() -> None:
     client, service, principal = _client()
     service.direct_models = []
@@ -1730,6 +1759,44 @@ def test_attachment_upload_decodes_percent_encoded_filename_header(tmp_path: Pat
     assert response.status_code == 200
     assert response.json()["filename"] == filename
     assert response.json()["kind"] == "image"
+
+
+def test_conversation_zip_upload_records_authenticated_scope(tmp_path: Path) -> None:
+    client, _, principal = _client(attachment_store_dir=tmp_path)
+    conversation_id = "conv-import"
+
+    async def find(tenant_id: UUID, requested_id: str) -> object:
+        assert (tenant_id, requested_id) == (principal.tenant_id, conversation_id)
+        return SimpleNamespace(conversation_id=conversation_id, archived_at=None)
+
+    assert isinstance(client.app, FastAPI)
+    client.app.state.conversation_repository = SimpleNamespace(find=find)
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("src/main.js", "export const ready = true;\n")
+
+    response = client.post(
+        "/api/v1/runs/attachments/upload",
+        params={"conversation_id": conversation_id},
+        headers={
+            **bearer(),
+            "X-Agent-Hub-Filename": "source.zip",
+            "Content-Type": "application/zip",
+        },
+        content=archive_buffer.getvalue(),
+    )
+
+    assert response.status_code == 200
+    attachment_id = response.json()["id"]
+    metadata = json.loads(
+        (tmp_path / str(principal.tenant_id) / f"{attachment_id}.json").read_text(encoding="utf-8")
+    )
+    assert metadata["owner_actor_id"] == str(principal.user_id)
+    assert metadata["conversation_id"] == conversation_id
+    source = UploadedSourceZip(kind="upload", attachment_id=attachment_id, sha256=response.json()["sha256"])
+    assert read_owned_upload(
+        tmp_path, principal.tenant_id, principal.user_id, source, conversation_id=conversation_id,
+    ) == archive_buffer.getvalue()
 
 
 def test_attachment_upload_extracts_common_archive_manifest_safely(tmp_path: Path) -> None:

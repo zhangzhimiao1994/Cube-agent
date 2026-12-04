@@ -40,7 +40,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import yaml
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import (
     BaseModel,
@@ -93,6 +93,19 @@ from agent_hub.files.generated import (
     ZIP_MIME_TYPE,
     GeneratedFileStore,
     validate_generated_filename,
+)
+from agent_hub.files.workspace import ProjectWorkspaceStore
+from agent_hub.files.workspace_import import (
+    MAX_SOURCE_ZIP_BYTES,
+    GeneratedSourceZip,
+    PendingWorkspaceImport,
+    WorkspaceBusy,
+    WorkspaceImportConflict,
+    WorkspaceImportKeyConflict,
+    WorkspaceImportReceipt,
+    WorkspaceImportRequest,
+    WorkspaceImportUnavailable,
+    read_owned_upload,
 )
 from agent_hub.mcp.manifest import McpConfigCapabilityManifestSource
 from agent_hub.models.capabilities import infer_model_capabilities
@@ -171,6 +184,7 @@ from agent_hub.runs.repository import (
     public_autogen_role_artifact_content,
 )
 from agent_hub.runs.self_repair import repair_proposal_projection
+from agent_hub.runs.workspace_imports import get_pending_workspace_import, import_workspace_source
 from agent_hub.runtime import direct_delivery_report
 from agent_hub.runtime.contracts import Artifact, JsonValue
 from agent_hub.runtime.failure_reason import (
@@ -3634,6 +3648,15 @@ class AdminResourceService(Protocol):
     ) -> tuple[ConversationMetadataResponse, ...]: ...
 
     async def get_conversation(self, conversation_id: str) -> ConversationResponse: ...
+
+    async def import_conversation_source_zip(
+        self, conversation_id: str, body: WorkspaceImportRequest, *,
+        store: ProjectWorkspaceStore, upload_root: Path, idempotency_key: str,
+    ) -> WorkspaceImportReceipt: ...
+
+    async def pending_conversation_source_import(
+        self, conversation_id: str, project_id: str, workspace_session_id: str,
+    ) -> PendingWorkspaceImport | None: ...
 
     async def update_conversation(
         self, conversation_id: str, request: ConversationUpdateRequest
@@ -7365,6 +7388,17 @@ class InMemoryAdminResourceService:
             mime_type=mime_type,
         )
 
+    async def import_conversation_source_zip(
+        self, conversation_id: str, body: WorkspaceImportRequest, *,
+        store: ProjectWorkspaceStore, upload_root: Path, idempotency_key: str,
+    ) -> WorkspaceImportReceipt:
+        raise WorkspaceImportUnavailable("persistent workspace import is unavailable")
+
+    async def pending_conversation_source_import(
+        self, conversation_id: str, project_id: str, workspace_session_id: str,
+    ) -> PendingWorkspaceImport | None:
+        return None
+
     async def create_project_workspace(
         self, request: ProjectWorkspaceCreateRequest
     ) -> ProjectWorkspaceResponse:
@@ -9535,6 +9569,71 @@ class PersistentAdminResourceService(InMemoryAdminResourceService):
             path=path,
             filename=metadata["filename"],
             mime_type=metadata["mime_type"],
+        )
+
+    async def import_conversation_source_zip(
+        self, conversation_id: str, body: WorkspaceImportRequest, *,
+        store: ProjectWorkspaceStore, upload_root: Path, idempotency_key: str,
+    ) -> WorkspaceImportReceipt:
+        from agent_hub.capabilities.scoped_read import ScopedReadError, _read_no_links
+
+        if self._conversation_repository is None:
+            raise WorkspaceImportUnavailable("conversation workspace binding is unavailable")
+
+        async def load_source(session: AsyncSession) -> bytes:
+            source = body.source
+            try:
+                if isinstance(source, GeneratedSourceZip):
+                    if (self._run_repository is None or self._generated_file_store is None
+                            or self._generated_artifact_dir is None):
+                        raise WorkspaceImportUnavailable("generated archive storage is unavailable")
+                    # Reuse the transaction that holds workspace admission. A second
+                    # checkout here can stall concurrent imports on a full pool.
+                    record = await self._run_repository.get(
+                        self._tenant_id, source.run_id, actor_id=self._actor_id, session=session,
+                    )
+                    route = record.routing_decision or {}
+                    if (record.tenant_id != self._tenant_id or record.actor_id != self._actor_id
+                            or record.id != source.run_id or record.status is not RunStatus.COMPLETED
+                            or (route.get("conversation_id"), route.get("project_id"), route.get("workspace_session_id"))
+                            != (conversation_id, body.project_id, body.workspace_session_id)):
+                        raise KeyError(source.artifact_id)
+                    metadata = _find_generated_file_metadata(
+                        await self._run_repository.raw_artifacts(self._tenant_id, source.run_id, session=session),
+                        source.artifact_id, expected_sha256=source.sha256,
+                    )
+                    if metadata["mime_type"] != ZIP_MIME_TYPE or metadata["artifact_id"] != str(source.artifact_id):
+                        raise KeyError(source.artifact_id)
+                    storage_key = metadata["storage_key"]
+                    self._generated_file_store.resolve_for(self._tenant_id, source.run_id, source.artifact_id, storage_key)
+                    blob = await asyncio.to_thread(
+                        _read_no_links, self._generated_artifact_dir.resolve(), tuple(PurePosixPath(storage_key).parts),
+                        max_bytes=MAX_SOURCE_ZIP_BYTES,
+                    )
+                    if len(blob) > MAX_SOURCE_ZIP_BYTES or hashlib.sha256(blob).hexdigest() != source.sha256:
+                        raise KeyError(source.artifact_id)
+                else:
+                    blob = await asyncio.to_thread(
+                        read_owned_upload, upload_root, self._tenant_id, self._actor_id, source,
+                        conversation_id=conversation_id,
+                    )
+            except (OSError, ValueError, ScopedReadError, RunNotFound):
+                raise KeyError("source ZIP was not found") from None
+            return blob
+
+        return await import_workspace_source(
+            self._conversation_repository, store, self._tenant_id, self._actor_id,
+            conversation_id, body, idempotency_key, load_source,
+        )
+
+    async def pending_conversation_source_import(
+        self, conversation_id: str, project_id: str, workspace_session_id: str,
+    ) -> PendingWorkspaceImport | None:
+        if self._conversation_repository is None:
+            return None
+        return await get_pending_workspace_import(
+            self._conversation_repository, self._tenant_id, self._actor_id,
+            conversation_id, project_id, workspace_session_id,
         )
 
     async def create_project_workspace(
@@ -17966,7 +18065,7 @@ def _artifact_file_metadata(
 
 
 def _find_generated_file_metadata(
-    artifacts: Iterable[Mapping[str, object]], artifact_id: UUID
+    artifacts: Iterable[Mapping[str, object]], artifact_id: UUID, *, expected_sha256: str | None = None,
 ) -> dict[str, str]:
     for artifact in artifacts:
         result = _artifact_result_content(artifact.get("content"))
@@ -17975,6 +18074,10 @@ def _find_generated_file_metadata(
         file_payload = result.get("file")
         metadata_payload = result.get("metadata")
         if not isinstance(file_payload, Mapping) or not isinstance(metadata_payload, Mapping):
+            continue
+        if expected_sha256 is not None and (
+            metadata_payload.get("sha256") != expected_sha256 or file_payload.get("sha256") != expected_sha256
+        ):
             continue
         if str(artifact_id) not in _generated_file_artifact_ids(artifact, file_payload, metadata_payload):
             continue
@@ -19599,6 +19702,65 @@ async def list_project_workspaces(
     return list(await service.list_project_workspaces())
 
 
+@router.get(
+    "/conversations/{conversation_id}/workspace/import",
+    response_model=PendingWorkspaceImport | None,
+    responses=error_responses(401, 403, 404, 422),
+)
+async def pending_conversation_source_import(
+    conversation_id: str,
+    principal: Annotated[AuthenticatedPrincipal, Depends(current_principal)],
+    service: Annotated[AdminResourceService, Depends(_service)],
+    project_id: Annotated[str, Query(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")],
+    workspace_session_id: Annotated[str, Query(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")],
+) -> PendingWorkspaceImport | None:
+    _require(principal, "run:create")
+    try:
+        return await service.pending_conversation_source_import(conversation_id, project_id, workspace_session_id)
+    except ConversationNotFound:
+        raise PublicAPIError(404, "not_found", "conversation workspace was not found") from None
+
+
+@router.post(
+    "/conversations/{conversation_id}/workspace/import",
+    response_model=WorkspaceImportReceipt,
+    status_code=201,
+    responses=error_responses(401, 403, 404, 409, 422, 503),
+)
+async def import_conversation_source_zip(
+    conversation_id: str,
+    body: WorkspaceImportRequest,
+    request: Request,
+    principal: Annotated[AuthenticatedPrincipal, Depends(current_principal)],
+    service: Annotated[AdminResourceService, Depends(_service)],
+    idempotency_key: Annotated[str, Header(
+        alias="Idempotency-Key", min_length=1, max_length=90, pattern=r"^[A-Za-z0-9._:-]+$",
+    )],
+) -> WorkspaceImportReceipt:
+    from agent_hub.api.routers.runs import _attachment_store_dir
+    from agent_hub.api.routers.workspaces import _workspace_store
+
+    _require(principal, "run:create")
+    store = cast(ProjectWorkspaceStore, _workspace_store(request))
+    try:
+        return await service.import_conversation_source_zip(
+            conversation_id, body, store=store, upload_root=_attachment_store_dir(request),
+            idempotency_key=idempotency_key,
+        )
+    except (ConversationNotFound, KeyError):
+        raise PublicAPIError(404, "not_found", "source ZIP or conversation workspace was not found") from None
+    except WorkspaceImportConflict:
+        raise PublicAPIError(409, "workspace_import_conflict", "workspace must be empty to import source") from None
+    except WorkspaceBusy:
+        raise PublicAPIError(409, "workspace_busy", "workspace is in use") from None
+    except WorkspaceImportKeyConflict:
+        raise PublicAPIError(409, "idempotency_conflict", "import key belongs to a different request") from None
+    except ValueError:
+        raise PublicAPIError(422, "invalid_source_zip", "ZIP failed workspace import validation") from None
+    except (WorkspaceImportUnavailable, OSError):
+        raise PublicAPIError(503, "workspace_import_unavailable", "workspace import could not be confirmed") from None
+
+
 @router.post(
     "/conversations",
     response_model=ConversationResponse,
@@ -19657,7 +19819,7 @@ async def get_conversation(
 @router.patch(
     "/conversations/{conversation_id}",
     response_model=ConversationResponse,
-    responses=error_responses(401, 403, 404, 422),
+    responses=error_responses(401, 403, 404, 409, 422),
 )
 async def update_conversation(
     conversation_id: str,
@@ -19671,6 +19833,8 @@ async def update_conversation(
         await _stop_conversation_preview(request, principal.tenant_id, conversation_id)
     try:
         response = await service.update_conversation(conversation_id, body)
+    except WorkspaceBusy as error:
+        raise PublicAPIError(409, "workspace_import_pending", str(error)) from error
     except (ConversationNotFound, KeyError) as error:
         raise PublicAPIError(404, "conversation_not_found", "conversation was not found") from error
     return response

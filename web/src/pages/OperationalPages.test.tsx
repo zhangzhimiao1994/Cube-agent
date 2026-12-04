@@ -702,6 +702,15 @@ async function openWorkbenchProcessButton(
 
 describe("operational management pages", () => {
   const requests: Array<{ body: unknown; headers: Record<string, string>; method: string; path: string }> = [];
+  const zipImportPath = "/api/v1/admin/conversations/conv-previous/workspace/import";
+  const serverZipRecovery = {
+    idempotency_key: "server-reserved-zip:42",
+    body: {
+      project_id: "default",
+      workspace_session_id: "conv-previous",
+      source: { kind: "upload", attachment_id: "att_fedcba9876543210fedcba9876543210", sha256: "f".repeat(64) },
+    },
+  };
   let visibleRunListItem = runListItem;
   let visibleRunDetail = runDetail;
   let visibleConversationRuns = [runDetail];
@@ -719,6 +728,12 @@ describe("operational management pages", () => {
   let visiblePluginSigningKeys = pluginSigningKeys;
   let failCapabilityManifest = false;
   let currentPrincipalRole = "super_admin";
+  let currentPrincipalUserId = "11111111-1111-4111-8111-111111111111";
+  let currentPrincipalTenantId = "33333333-3333-4333-8333-333333333333";
+  let loseWorkspaceImportResponse = false;
+  let workspaceImportSourceMissing = false;
+  let pendingZipOnServer: typeof serverZipRecovery | null = null;
+  let pendingZipReadGate: Promise<void> | null = null;
   let visibleWorkspaceFiles = {
     items: [] as Array<{
       path: string;
@@ -802,6 +817,12 @@ describe("operational management pages", () => {
     visiblePluginSigningKeys = pluginSigningKeys;
     failCapabilityManifest = false;
     currentPrincipalRole = "super_admin";
+    currentPrincipalUserId = "11111111-1111-4111-8111-111111111111";
+    currentPrincipalTenantId = "33333333-3333-4333-8333-333333333333";
+    loseWorkspaceImportResponse = false;
+    workspaceImportSourceMissing = false;
+    pendingZipOnServer = null;
+    pendingZipReadGate = null;
     visibleWorkspaceFiles = {
       items: [],
       bundle_download_url: "/api/v1/workspaces/projects/default/sessions/conv-previous/bundle/download",
@@ -860,8 +881,8 @@ describe("operational management pages", () => {
         }
         if (path === "/api/v1/auth/me") {
           return jsonResponse({
-            user_id: "11111111-1111-4111-8111-111111111111",
-            tenant_id: "33333333-3333-4333-8333-333333333333",
+            user_id: currentPrincipalUserId,
+            tenant_id: currentPrincipalTenantId,
             role: currentPrincipalRole,
           });
         }
@@ -993,6 +1014,27 @@ describe("operational management pages", () => {
             ...(body.archived === false ? { archived_at: null } : {}),
           };
           return jsonResponse(visibleConversationMetadata);
+        }
+        if (path === zipImportPath && method === "GET") {
+          const search = new URL(requestPath, "https://agent-hub.test").searchParams;
+          if (search.get("project_id") !== "default" || search.get("workspace_session_id") !== "conv-previous") {
+            return jsonResponse(null);
+          }
+          if (pendingZipReadGate) await pendingZipReadGate;
+          return jsonResponse(pendingZipOnServer);
+        }
+        if (path === zipImportPath && method === "POST") {
+          if (loseWorkspaceImportResponse) {
+            loseWorkspaceImportResponse = false;
+            throw new TypeError("Failed to fetch");
+          }
+          if (workspaceImportSourceMissing) {
+            return jsonResponse({ error: { code: "not_found", message: "source ZIP was not found" } }, { status: 404 });
+          }
+          pendingZipOnServer = null;
+          return jsonResponse({
+            import_id: "44444444-4444-4444-8444-444444444444", file_count: 2, size_bytes: 128,
+          }, { status: 201 });
         }
         if (path === "/api/v1/admin/conversations/conv-previous") {
           return jsonResponse({ ...visibleConversationMetadata, runs: visibleConversationRuns });
@@ -7872,6 +7914,270 @@ describe("operational management pages", () => {
       method: "POST",
     });
   });
+
+  it("binds a normal user's ZIP to the open conversation and imports only on confirmation", async () => {
+    currentPrincipalRole = "operator";
+    const user = userEvent.setup();
+    render(<TestApp initialPath="/?conversation=conv-previous" />);
+    await screen.findByText("会话：短视频脚本方案");
+    const zip = Uint8Array.from(readFileSync("e2e/fixtures/safe-skill.zip"));
+    const file = new File([zip], "source.zip", { type: "application/zip" });
+    await user.upload(screen.getByLabelText("上传文件或 Skill 压缩包"), file);
+
+    expect(vi.mocked(fetch).mock.calls.some(([input, init]) =>
+      String(input) === "/api/v1/runs/attachments/upload?conversation_id=conv-previous" &&
+      init?.method === "POST",
+    )).toBe(true);
+    const importPath = "/api/v1/admin/conversations/conv-previous/workspace/import";
+    await user.click(await screen.findByRole("button", { name: "导入 ZIP 到工作区" }));
+    const dialog = screen.getByRole("dialog", { name: "导入 ZIP 到工作区" });
+    expect(requests.some((request) => request.path === importPath && request.method === "POST")).toBe(false);
+    const zipChoice = within(dialog).getByRole<HTMLSelectElement>("combobox", { name: "ZIP 文件" });
+    expect(zipChoice.value).toBe("att_0123456789abcdef0123456789abcdef");
+    await user.click(within(dialog).getByRole("button", { name: "确认导入" }));
+
+    expect(await screen.findByText("已导入 2 个文件")).not.toBeNull();
+    expect(requests.filter((request) => request.path === importPath && request.method === "POST")).toMatchObject([{
+      method: "POST",
+      headers: { "idempotency-key": "zip-att_0123456789abcdef0123456789abcdef" },
+      body: {
+        project_id: "default",
+        workspace_session_id: "conv-previous",
+        source: { kind: "upload", attachment_id: "att_0123456789abcdef0123456789abcdef", sha256: "a".repeat(64) },
+      },
+    }]);
+  });
+
+  function populateZipWorkspace() {
+    visibleWorkspaceFiles = {
+      ...visibleWorkspaceFiles,
+      items: [{
+        path: "src/main.js",
+        filename: "main.js",
+        mime_type: "text/javascript",
+        size_bytes: 20,
+        sha256: "b".repeat(64),
+        download_url: "/api/v1/workspaces/projects/default/sessions/conv-previous/files/download?path=src%2Fmain.js",
+      }],
+    };
+  }
+
+  it("resumes a server-held ZIP receipt from a fresh tab with a populated workspace", async () => {
+    currentPrincipalRole = "operator";
+    pendingZipOnServer = serverZipRecovery;
+    populateZipWorkspace();
+    const user = userEvent.setup();
+    expect(zipRecoveryStorageKeys()).toHaveLength(0);
+    render(<TestApp initialPath="/?conversation=conv-previous" />);
+
+    await user.click(await screen.findByRole("button", { name: "导入 ZIP 到工作区" }));
+    expect(requests.find(({ path, method }) => path === zipImportPath && method === "GET")).toMatchObject({
+      headers: { authorization: "Bearer owner-token" },
+    });
+    const dialog = screen.getByRole("dialog", { name: "导入 ZIP 到工作区" });
+    const options = within(dialog).getAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual(["上次提交的 ZIP"]);
+    expect(within(dialog).queryByRole("link")).toBeNull();
+    expect(dialog.innerHTML).not.toContain("owner-token");
+    expect(dialog.innerHTML).not.toContain("server-reserved-zip:42");
+    expect(requests.filter(({ path, method }) => path === zipImportPath && method === "POST")).toHaveLength(0);
+    await user.click(within(dialog).getByRole("button", { name: "确认导入" }));
+
+    expect(await screen.findByText("已导入 2 个文件")).not.toBeNull();
+    expect(requests.filter(({ path, method }) => path === zipImportPath && method === "POST")).toMatchObject([{
+      headers: { "idempotency-key": "server-reserved-zip:42" },
+      body: {
+        project_id: "default",
+        workspace_session_id: "conv-previous",
+        source: { kind: "upload", attachment_id: "att_fedcba9876543210fedcba9876543210", sha256: "f".repeat(64) },
+      },
+    }]);
+    expect(requests.some(({ path }) => path === "/api/v1/runs/attachments/upload")).toBe(false);
+    expect(zipRecoveryStorageKeys()).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "导入 ZIP 到工作区" })).toBeNull();
+  });
+
+  it("withholds a cached server ZIP receipt while refreshing the conversation scope", async () => {
+    currentPrincipalRole = "operator";
+    pendingZipOnServer = serverZipRecovery;
+    populateZipWorkspace();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function mountConversation() {
+      return render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/?conversation=conv-previous"]}>
+            <AuthProvider><AppRoutes /></AuthProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    }
+    const first = mountConversation();
+    await screen.findByRole("button", { name: "导入 ZIP 到工作区" });
+    first.unmount();
+    pendingZipOnServer = null;
+    let releasePendingRead!: () => void;
+    pendingZipReadGate = new Promise<void>((resolve) => { releasePendingRead = resolve; });
+
+    mountConversation();
+    try {
+      await waitFor(() => expect(requests.filter(({ path, method }) => path === zipImportPath && method === "GET")).toHaveLength(2));
+      expect(screen.queryByRole("button", { name: "导入 ZIP 到工作区" })).toBeNull();
+    } finally {
+      releasePendingRead();
+    }
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.queryByRole("button", { name: "导入 ZIP 到工作区" })).toBeNull();
+  });
+
+  it("keeps a ZIP as an attachment when the current workspace contains files", async () => {
+    currentPrincipalRole = "operator";
+    populateZipWorkspace();
+    const user = userEvent.setup();
+    render(<TestApp initialPath="/?conversation=conv-previous" />);
+    await screen.findByText("会话：短视频脚本方案");
+    await user.upload(screen.getByLabelText("上传文件或 Skill 压缩包"),
+      new File(["source-zip-test-bytes"], "source.zip", { type: "application/zip" }));
+    await screen.findByText("source.zip");
+    expect(screen.queryByRole("button", { name: "导入 ZIP 到工作区" })).toBeNull();
+  });
+
+  async function submitZipAndLoseResponse(user: ReturnType<typeof userEvent.setup>) {
+    currentPrincipalRole = "operator";
+    loseWorkspaceImportResponse = true;
+    const page = render(<TestApp initialPath="/?conversation=conv-previous" />);
+    await screen.findByText("会话：短视频脚本方案");
+    const file = new File(["source-zip-test-bytes"], "source.zip", { type: "application/zip" });
+    await user.upload(screen.getByLabelText("上传文件或 Skill 压缩包"), file);
+    await user.click(await screen.findByRole("button", { name: "导入 ZIP 到工作区" }));
+    const dialog = screen.getByRole("dialog", { name: "导入 ZIP 到工作区" });
+    await user.click(within(dialog).getByRole("button", { name: "确认导入" }));
+    await within(dialog).findByRole("alert");
+    return page;
+  }
+
+  function zipRecoveryStorageKeys() {
+    return Object.keys(window.sessionStorage).filter((key) => key.startsWith("agent_hub_workspace_zip_import_v1:"));
+  }
+
+  it("retries the exact uploaded ZIP import after reload past upload expiry and clears it after success", async () => {
+    const user = userEvent.setup();
+    const { unmount } = await submitZipAndLoseResponse(user);
+    const keys = zipRecoveryStorageKeys();
+    expect(keys).toHaveLength(1);
+    expect(JSON.parse(window.sessionStorage.getItem(keys[0])!)).toEqual({
+      projectId: "default",
+      sessionId: "conv-previous",
+      source: { kind: "upload", attachment_id: "att_0123456789abcdef0123456789abcdef", sha256: "a".repeat(64) },
+    });
+    unmount();
+
+    populateZipWorkspace();
+    const afterExpiry = Math.max(Date.now(), Date.parse("2026-08-17T00:00:00Z")) + 2 * 24 * 60 * 60 * 1000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(afterExpiry);
+    const page = render(<TestApp initialPath="/?conversation=conv-previous" />);
+    const attempts = () => requests.filter(({ path, method }) => path === zipImportPath && method === "POST");
+    try {
+      await user.click(await screen.findByRole("button", { name: "导入 ZIP 到工作区" }));
+      const dialog = screen.getByRole("dialog", { name: "导入 ZIP 到工作区" });
+      expect(attempts()).toHaveLength(1);
+      await user.click(within(dialog).getByRole("button", { name: "确认导入" }));
+      expect(await screen.findByText("已导入 2 个文件")).not.toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+    expect(attempts()).toHaveLength(2);
+    expect(attempts()[1]).toMatchObject({
+      method: "POST",
+      headers: { "idempotency-key": "zip-att_0123456789abcdef0123456789abcdef" },
+      body: {
+        project_id: "default",
+        workspace_session_id: "conv-previous",
+        source: { kind: "upload", attachment_id: "att_0123456789abcdef0123456789abcdef", sha256: "a".repeat(64) },
+      },
+    });
+    expect(requests.filter((request) => request.path === "/api/v1/runs/attachments/upload")).toHaveLength(1);
+    expect(zipRecoveryStorageKeys()).toHaveLength(0);
+    page.unmount();
+
+    render(<TestApp initialPath="/?conversation=conv-previous" />);
+    await screen.findByText("会话：短视频脚本方案");
+    expect(screen.queryByRole("button", { name: "导入 ZIP 到工作区" })).toBeNull();
+  });
+
+  it("retries a generated ZIP by its original artifact after reload", async () => {
+    currentPrincipalRole = "operator";
+    loseWorkspaceImportResponse = true;
+    const artifactId = "55555555-5555-4555-8555-555555555555";
+    visibleRunDetail = {
+      ...visibleRunDetail,
+      explicit_details: { ...visibleRunDetail.explicit_details, project_id: "default", workspace_session_id: "conv-previous" },
+      artifacts: [{
+        id: artifactId, kind: "tool_result", title: "源码交付", filename: "generated.zip",
+        mime_type: "application/zip", size_bytes: 24, sha256: "d".repeat(64),
+        download_url: `/api/v1/admin/runs/${runId}/artifacts/${artifactId}/download`, presentation: "final_attachment",
+      }],
+    };
+    visibleConversationRuns = [visibleRunDetail];
+    const user = userEvent.setup();
+    const first = render(<TestApp initialPath="/?conversation=conv-previous" />);
+    await user.click(await screen.findByRole("button", { name: "导入 ZIP 到工作区" }));
+    let dialog = screen.getByRole("dialog", { name: "导入 ZIP 到工作区" });
+    await user.click(within(dialog).getByRole("button", { name: "确认导入" }));
+    await within(dialog).findByRole("alert");
+    first.unmount();
+    populateZipWorkspace();
+
+    render(<TestApp initialPath="/?conversation=conv-previous" />);
+    await user.click(await screen.findByRole("button", { name: "导入 ZIP 到工作区" }));
+    dialog = screen.getByRole("dialog", { name: "导入 ZIP 到工作区" });
+    await user.click(within(dialog).getByRole("button", { name: "确认导入" }));
+    expect(await screen.findByText("已导入 2 个文件")).not.toBeNull();
+    const attempts = requests.filter(({ path, method }) => path === zipImportPath && method === "POST");
+    expect(attempts).toHaveLength(2);
+    expect(attempts.map(({ headers, body }) => ({
+      key: headers?.["idempotency-key"], body,
+    }))).toEqual(Array.from({ length: 2 }, () => ({
+      key: `zip-${runId}-${artifactId}`,
+      body: { project_id: "default", workspace_session_id: "conv-previous", source: {
+        kind: "generated", run_id: runId, artifact_id: artifactId, sha256: "d".repeat(64),
+      } },
+    })));
+  });
+
+  it("clears uploaded ZIP recovery after the server rejects the missing source", async () => {
+    const user = userEvent.setup();
+    const { unmount } = await submitZipAndLoseResponse(user);
+    expect(zipRecoveryStorageKeys()).toHaveLength(1);
+    unmount();
+
+    workspaceImportSourceMissing = true;
+    render(<TestApp initialPath="/?conversation=conv-previous" />);
+    await user.click(await screen.findByRole("button", { name: "导入 ZIP 到工作区" }));
+    const dialog = screen.getByRole("dialog", { name: "导入 ZIP 到工作区" });
+    await user.click(within(dialog).getByRole("button", { name: "确认导入" }));
+    expect(await within(dialog).findByRole("alert")).not.toBeNull();
+    expect(zipRecoveryStorageKeys()).toHaveLength(0);
+  });
+
+  it.each(["account", "tenant", "project", "workspace", "archived"] as const)(
+    "does not recover an uploaded ZIP after a change in %s",
+    async (scope) => {
+      const user = userEvent.setup();
+      const { unmount } = await submitZipAndLoseResponse(user);
+      unmount();
+      if (scope === "account") currentPrincipalUserId = "55555555-5555-4555-8555-555555555555";
+      if (scope === "tenant") currentPrincipalTenantId = "66666666-6666-4666-8666-666666666666";
+      if (scope === "project") visibleConversationMetadata = { ...visibleConversationMetadata, project_id: "other" };
+      if (scope === "workspace") visibleConversationMetadata = { ...visibleConversationMetadata, workspace_path: "other" };
+      if (scope === "archived") visibleConversationMetadata = { ...visibleConversationMetadata, archived_at: "2026-09-26T08:00:00Z" };
+
+      render(<TestApp initialPath="/?conversation=conv-previous" />);
+      await screen.findByText("会话：短视频脚本方案");
+      expect(screen.queryByRole("button", { name: "导入 ZIP 到工作区" })).toBeNull();
+      expect(zipRecoveryStorageKeys()).toHaveLength(1);
+      expect(requests.filter(({ path, method }) => path === zipImportPath && method === "POST")).toHaveLength(1);
+    },
+  );
 
   it("uploads an image attachment from chat and submits its attachment id with the run", async () => {
     const user = userEvent.setup();

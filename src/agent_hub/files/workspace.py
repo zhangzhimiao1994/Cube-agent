@@ -14,11 +14,15 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote
 from uuid import UUID
 
+if TYPE_CHECKING:
+    from agent_hub.files.workspace_import import SourceZipFile, WorkspaceImportResult
+
 WORKSPACE_ZIP_MIME_TYPE = "application/zip"
+WORKSPACE_IMPORT_MARKER = ".workspace-import-receipt.json"
 WORKSPACE_METADATA_DOTFILES = frozenset({
     ".dockerignore",
     ".editorconfig",
@@ -44,6 +48,7 @@ _EXCLUDED_WORKSPACE_DIRECTORIES = frozenset({
     ".bundles",
 })
 PROJECT_PRIVATE_NAMES = frozenset({
+    WORKSPACE_IMPORT_MARKER,
     "credentials", "credentials.json", "credentials.yaml", "credentials.yml",
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "netrc", "npmrc", "pypirc",
 })
@@ -279,6 +284,38 @@ class ProjectWorkspaceStore:
         return self._metadata_for(
             tenant_id, project_id, session_id, safe_path, destination, mime_type
         )
+
+    def import_source_zip(
+        self, tenant_id: UUID, project_id: str, session_id: str, blob: bytes,
+    ) -> WorkspaceImportResult:
+        files = self.prepare_source_zip(blob)
+        return self.publish_source_zip(tenant_id, project_id, session_id, files)
+
+    def prepare_source_zip(self, blob: bytes) -> tuple[SourceZipFile, ...]:
+        from agent_hub.files.workspace_import import read_source_zip
+
+        return read_source_zip(blob, max_files=self._max_bundle_files,
+                               max_file_bytes=self._max_file_bytes, max_total_bytes=self._max_bundle_bytes)
+
+    def publish_source_zip(
+        self, tenant_id: UUID, project_id: str, session_id: str, files: tuple[SourceZipFile, ...],
+        *, marker: bytes | None = None,
+    ) -> WorkspaceImportResult:
+        from agent_hub.files.workspace_import import publish_empty_session
+
+        return publish_empty_session(self._root, tenant_id, project_id, session_id, files, marker=marker)
+
+    def confirm_source_zip(
+        self, tenant_id: UUID, project_id: str, session_id: str, marker: bytes,
+    ) -> bool:
+        from agent_hub.files.workspace_import import confirm_published_session
+
+        return confirm_published_session(self._root, tenant_id, project_id, session_id, marker)
+
+    def require_empty_import_target(self, tenant_id: UUID, project_id: str, session_id: str) -> None:
+        from agent_hub.files.workspace_import import require_empty_session
+
+        require_empty_session(self._root, tenant_id, project_id, session_id)
 
     def list_files(
         self,

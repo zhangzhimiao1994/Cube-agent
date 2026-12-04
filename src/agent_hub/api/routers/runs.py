@@ -36,13 +36,14 @@ from agent_hub.capabilities.review_repository import (
 )
 from agent_hub.domain.runs import RunStatus, TaskMode
 from agent_hub.execution_backends import execution_backend_unavailable_reason
+from agent_hub.files.workspace_import import WorkspaceBusy
 from agent_hub.runs.authorization import _AuthenticatedInput, _capture_authenticated_input
 from agent_hub.runs.conversation_queue import (
     ConversationQueueConflict,
     ConversationQueueItem,
     ConversationQueueNotFound,
 )
-from agent_hub.runs.conversations import ConversationArchived
+from agent_hub.runs.conversations import ConversationArchived, ConversationRepository
 from agent_hub.runs.execution_activity import ExecutionActivity
 from agent_hub.runs.repository import CapabilityApprovalSnapshot, RunConflict, RunNotFound
 from agent_hub.runs.self_repair import repair_proposal_projection
@@ -1109,7 +1110,7 @@ def _write_archive_manifest(
 @router.post(
     "/attachments/upload",
     response_model=AttachmentUploadResponse,
-    responses=error_responses(401, 403, 413, 422, 500),
+    responses=error_responses(401, 403, 404, 413, 422, 500, 503),
 )
 async def upload_attachment(
     request: Request,
@@ -1117,7 +1118,21 @@ async def upload_attachment(
     filename_header: Annotated[str | None, Header(alias="X-Agent-Hub-Filename")] = None,
     filename_encoding_header: Annotated[str | None, Header(alias="X-Agent-Hub-Filename-Encoding")] = None,
     content_type: Annotated[str | None, Header(alias="Content-Type")] = None,
+    conversation_id: Annotated[str | None, Query(min_length=4, max_length=128)] = None,
 ) -> AttachmentUploadResponse:
+    if conversation_id is not None:
+        repository = cast(
+            ConversationRepository | None, getattr(request.app.state, "conversation_repository", None)
+        )
+        if repository is None:
+            raise PublicAPIError(503, "service_unavailable", "conversation service unavailable")
+        conversation = await repository.find(principal.tenant_id, conversation_id)
+        if (
+            conversation is None
+            or conversation.conversation_id != conversation_id
+            or conversation.archived_at is not None
+        ):
+            raise PublicAPIError(404, "conversation_not_found", "conversation was not found")
     filename = _safe_attachment_filename(_decode_upload_filename_header(filename_header, filename_encoding_header))
     media_type = (content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
     body = await request.body()
@@ -1160,6 +1175,8 @@ async def upload_attachment(
                 "sha256": digest,
                 "expires_at": expires_at.isoformat(),
                 "source": "web",
+                "owner_actor_id": str(principal.user_id),
+                "conversation_id": conversation_id,
             },
             ensure_ascii=False,
             indent=2,
@@ -1440,6 +1457,8 @@ async def create_run(
             reason,
             details={"reason": reason},
         ) from error
+    except WorkspaceBusy as error:
+        raise PublicAPIError(409, "workspace_import_pending", str(error)) from error
     except ConversationArchived as error:
         reason = str(error)
         raise PublicAPIError(
@@ -1531,6 +1550,8 @@ async def queue_conversation_message(
         )
     except (ConversationQueueConflict, ConversationQueueNotFound) as error:
         raise _queue_error(error) from error
+    except WorkspaceBusy as error:
+        raise PublicAPIError(409, "workspace_import_pending", str(error)) from error
     except ConversationArchived as error:
         raise PublicAPIError(409, "conversation_archived", str(error)) from error
     except VibeCodingUnavailable as error:
@@ -1811,6 +1832,8 @@ async def retry_recovery(
             tenant_id=principal.tenant_id, actor_id=principal.user_id,
             run_id=run_id, version=body.version,
         )
+    except WorkspaceBusy as error:
+        raise PublicAPIError(409, "workspace_import_pending", str(error)) from error
     except RunNotFound as error:
         raise _run_not_found() from error
     except RunConflict as error:

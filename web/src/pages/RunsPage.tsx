@@ -1,5 +1,5 @@
 import { resolutionTimeoutMeta } from "../lib/resolutionTimeout";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -7,6 +7,7 @@ import { z } from "zod";
 import { ArrowUp, Copy, FolderClock, MoreHorizontal } from "lucide-react";
 
 import { ApiError, api, formatApiError, type AttachmentUpload, type Conversation, type ConversationMetadata, type ConversationQueueItem, type ModelDeployment, type ProjectWorkspace, type RunDetail, type RunListItem, type Skill, type SkillArchiveUpload, type SubmittedRun, type WebPreview, type WorkspaceDirectoryList, type WorkspaceFileList } from "../api/client";
+import { WorkspaceSourceZipSchema, WorkspaceZipIdempotencyKeySchema, type WorkspaceSourceZip } from "../api/client";
 import { APP_BRAND_NAME } from "../app/brand";
 import { PreviewFrame } from "../preview/PreviewFrame";
 import { BoundedTextBlock, OutputContent, copyOutputText as copyTextToClipboard, hasStructuredOutput, isMarkdownOutputFile, outputFileLanguage, outputMachineLanguage } from "../components/OutputContent";
@@ -81,6 +82,7 @@ type ChatAttachmentDraft = {
   size: number;
   kind: "archive" | "image" | "context";
   attachment?: AttachmentUpload;
+  importConversationId?: string;
 };
 type TemporaryAgentProposal = NonNullable<SubmittedRun["temporary_agent_proposal"]>;
 type ScheduleProposal = NonNullable<SubmittedRun["schedule_proposal"]>;
@@ -6478,6 +6480,140 @@ function isConversationReadDenied(error: unknown) {
   return error instanceof ApiError && [401, 403, 404].includes(error.status);
 }
 
+type SourceZipAttempt = { source: WorkspaceSourceZip; idempotencyKey?: string };
+type SourceZipChoice = SourceZipAttempt & { id: string; name: string };
+
+const workspaceZipRecoverySchema = z.strictObject({
+  projectId: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  sessionId: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  source: WorkspaceSourceZipSchema,
+  idempotencyKey: WorkspaceZipIdempotencyKeySchema.optional(),
+});
+type WorkspaceZipRecovery = z.infer<typeof workspaceZipRecoverySchema>;
+
+function workspaceSourceZipId(source: WorkspaceSourceZip): string {
+  return source.kind === "upload" ? source.attachment_id : `${source.run_id}/${source.artifact_id}`;
+}
+
+function readWorkspaceZipRecovery(key: string): WorkspaceZipRecovery | null {
+  try {
+    const value = window.sessionStorage.getItem(key);
+    return value === null ? null : workspaceZipRecoverySchema.parse(JSON.parse(value));
+  } catch {
+    return null;
+  }
+}
+
+function writeWorkspaceZipRecovery(key: string, value: WorkspaceZipRecovery | null) {
+  try {
+    if (value) window.sessionStorage.setItem(key, JSON.stringify(value));
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // The current page can still retry in memory when session storage is unavailable.
+  }
+}
+
+function isFinalWorkspaceZipError(error: unknown): boolean {
+  return error instanceof ApiError && [
+    "permission_denied", "not_found", "invalid_source_zip", "workspace_import_conflict", "idempotency_conflict",
+  ].includes(error.code);
+}
+
+function sourceZipChoices(upload: AttachmentUpload | undefined, runs: RunDetail[]): SourceZipChoice[] {
+  const choices: SourceZipChoice[] = [];
+  if (upload?.kind === "archive" && /\.zip$/i.test(upload.filename) && /^[a-f0-9]{64}$/.test(upload.sha256)) {
+    choices.push({ id: upload.id, name: upload.filename,
+      source: { kind: "upload", attachment_id: upload.id, sha256: upload.sha256 } });
+  }
+  for (const run of runs) {
+    if (run.status !== "completed") continue;
+    for (const artifact of dedupeDownloadableArtifacts(run.artifacts.filter(isFinalDownloadableArtifact))) {
+      if (!artifact.filename || !/\.zip$/i.test(artifact.filename) || artifact.mime_type !== "application/zip" ||
+          !artifact.sha256 || !/^[a-f0-9]{64}$/.test(artifact.sha256)) continue;
+      const route = /^\/api\/v1\/(?:admin\/)?runs\/([a-f0-9-]{36})\/artifacts\/([a-f0-9-]{36})\/download$/
+        .exec(artifact.download_url);
+      if (!route || route[1] !== run.id) continue;
+      choices.push({ id: `${run.id}/${route[2]}`, name: artifact.filename,
+        source: { kind: "generated", run_id: run.id, artifact_id: route[2], sha256: artifact.sha256 } });
+    }
+  }
+  return choices;
+}
+
+function WorkspaceZipImport({
+  conversationId,
+  projectId,
+  sessionId,
+  choices,
+  disabled,
+  onAttempt,
+  onFinished,
+  onWorkspaceChange,
+}: {
+  conversationId: string;
+  projectId: string;
+  sessionId: string;
+  choices: SourceZipChoice[];
+  disabled: boolean;
+  onAttempt: (attempt: SourceZipAttempt) => void;
+  onFinished: (attempt: SourceZipAttempt) => void;
+  onWorkspaceChange: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [selectedId, setSelectedId] = useState("");
+  const sending = useRef(false);
+  const selected = choices.find((choice) => choice.id === selectedId);
+  const importing = useMutation({
+    retry: false,
+    mutationFn: ({ source, idempotencyKey }: SourceZipAttempt) => api.importConversationSourceZip(conversationId, {
+      project_id: projectId, workspace_session_id: sessionId, source,
+    }, idempotencyKey),
+    onSuccess: (_, attempt) => {
+      onFinished(attempt);
+      setOpen(false);
+      onWorkspaceChange();
+    },
+    onError: (error, attempt) => {
+      if (isFinalWorkspaceZipError(error)) onFinished(attempt);
+      onWorkspaceChange();
+    },
+    onSettled: () => { sending.current = false; },
+  });
+
+  return <>
+    {choices.length > 0 ? <button type="button" className="secondary-action" disabled={disabled || importing.isPending}
+      onClick={() => {
+        importing.reset();
+        setSelectedId(choices[0]?.id ?? "");
+        setOpen(true);
+      }}>
+      导入 ZIP 到工作区
+    </button> : null}
+    {importing.data ? <span role="status">已导入 {importing.data.file_count} 个文件</span> : null}
+    {open ? <ConversationDialogShell title="导入 ZIP 到工作区"
+      onClose={() => { if (!sending.current) setOpen(false); }}>
+      <p>项目 <strong>{projectId}</strong> · 会话工作区 <strong>{sessionId}</strong></p>
+      <p>仅可导入空工作区。此操作会添加源文件。</p>
+      <label>ZIP 文件
+        <select value={selectedId} disabled={importing.isPending} onChange={(event) => setSelectedId(event.target.value)}>
+          {choices.map((choice) => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
+        </select>
+      </label>
+      <button type="button" disabled={disabled || !selected || importing.isPending}
+        onClick={() => {
+          if (disabled || !selected || sending.current) return;
+          sending.current = true;
+          const attempt = { source: selected.source, idempotencyKey: selected.idempotencyKey };
+          onAttempt(attempt);
+          importing.mutate(attempt);
+        }}>
+        {importing.isPending ? "正在导入…" : "确认导入"}
+      </button>
+      {importing.isError ? <p role="alert">{formatApiError(importing.error, "导入失败")}</p> : null}
+    </ConversationDialogShell> : null}
+  </>;
+}
+
 export function RunsPage() {
   const auth = useAuth();
   if (auth.loading) return <p>正在确认身份...</p>;
@@ -6651,7 +6787,8 @@ function RunsPageForActor() {
   const [conversationPreviewFile, setConversationPreviewFile] = useState<WorkbenchFileItem | null>(null);
   const [modeSelectionCandidate, setModeSelection] = useState<ModeSelection | null>(null);
   const [skillInstallCandidate, setSkillInstallCandidate] = useState<SkillInstallCandidate | null>(null);
-  const [attachmentDraft, setAttachmentDraft] = useState<ChatAttachmentDraft | null>(null);
+  const [storedAttachmentDraft, setAttachmentDraft] = useState<ChatAttachmentDraft | null>(null);
+  const [storedZipRecovery, setStoredZipRecovery] = useState<{ key: string; value: WorkspaceZipRecovery } | null>(null);
   const [archiveInstallFile, setArchiveInstallFile] = useState<File | null>(null);
   const [conversationRunCache, setConversationRunCache] = useState<Record<string, RunDetail[]>>({});
   const [deniedReads, setDeniedReads] = useState(() => ({ conversation: new Set<string>(), run: new Set<string>() }));
@@ -6769,6 +6906,8 @@ function RunsPageForActor() {
 
   const selectedRunConversationId = runConversationId(selectedRun.data);
   const activeConversationId = conversationId.trim();
+  const attachmentDraft = storedAttachmentDraft?.importConversationId &&
+    storedAttachmentDraft.importConversationId !== activeConversationId ? null : storedAttachmentDraft;
   const conversationIdRef = useRef(activeConversationId);
   conversationIdRef.current = activeConversationId;
   useEffect(() => {
@@ -6824,6 +6963,35 @@ function RunsPageForActor() {
   });
   const activeConversationDenied =
     deniedReads.conversation.has(activeConversationId) || isConversationReadDenied(activeConversation.error);
+  const currentConversationArchived = !activeConversationDenied && Boolean(activeConversation.data?.archived_at);
+  const importConversation = activeConversation.isError ? undefined : activeConversation.data;
+  const canCreateRun = hasPermission("run:create");
+  const importProject = importConversation?.project_id;
+  const importSession = importConversation?.workspace_path;
+  const zipRecoveryKey = permissionActor && canCreateRun && !activeConversationDenied && !currentConversationArchived &&
+    importConversation?.conversation_id === activeConversationId && importProject && importSession
+    ? "agent_hub_workspace_zip_import_v1:" +
+      JSON.stringify([...permissionActorKey, activeConversationId, importProject, importSession])
+    : null;
+  const pendingZipQueryKey = ["pending-workspace-zip-import", zipRecoveryKey];
+  const pendingZip = useQuery({
+    queryKey: pendingZipQueryKey,
+    queryFn: zipRecoveryKey && importProject && importSession
+      ? ({ signal }) => api.pendingConversationSourceZipImport(activeConversationId, importProject, importSession, signal)
+      : skipToken,
+    refetchOnMount: "always",
+    retry: false,
+  });
+  useEffect(() => {
+    if (!zipRecoveryKey) return;
+    const value = readWorkspaceZipRecovery(zipRecoveryKey);
+    if (value && value.projectId === importProject && value.sessionId === importSession) {
+      setStoredZipRecovery({ key: zipRecoveryKey, value });
+    } else {
+      writeWorkspaceZipRecovery(zipRecoveryKey, null);
+      setStoredZipRecovery((previous) => previous?.key === zipRecoveryKey ? null : previous);
+    }
+  }, [zipRecoveryKey, importProject, importSession]);
   const selectedRunDenied = Boolean(selectedRunId &&
     (deniedReads.run.has(selectedRunId) || isConversationReadDenied(selectedRun.error)));
   const rawReadableSelectedRun = activeConversationDenied || selectedRunDenied ||
@@ -7955,8 +8123,13 @@ function RunsPageForActor() {
   });
 
   const uploadAttachment = useMutation({
-    mutationFn: (file: File) => api.uploadAttachment(file),
-    onSuccess: (attachment, file) => {
+    mutationFn: ({ file, importConversationId }: {
+      file: File;
+      conversationId: string;
+      importConversationId?: string;
+    }) => api.uploadAttachment(file, importConversationId),
+    onSuccess: (attachment, { file, conversationId, importConversationId }) => {
+      if (conversationIdRef.current !== conversationId) return;
       const kind =
         attachment.kind === "image"
           ? "image"
@@ -7964,7 +8137,9 @@ function RunsPageForActor() {
             ? "archive"
             : "context";
       setSkillInstallCandidate(null);
-      setAttachmentDraft({ fileName: attachment.filename || file.name, size: attachment.size_bytes, kind, attachment });
+      setAttachmentDraft({
+        fileName: attachment.filename || file.name, size: attachment.size_bytes, kind, attachment, importConversationId,
+      });
       setArchiveInstallFile(kind === "archive" ? file : null);
       setSubmitNotice(
         kind === "archive"
@@ -7985,7 +8160,11 @@ function RunsPageForActor() {
     setAttachmentDraft(null);
     setSkillInstallCandidate(null);
     setArchiveInstallFile(isArchiveFileName(file.name) ? file : null);
-    uploadAttachment.mutate(file);
+    const conversation = activeConversation.data ?? listedConversationMetadata;
+    const importConversationId = /\.zip$/i.test(file.name) && !activeConversationDenied &&
+      conversation?.conversation_id === activeConversationId && conversation.created_at && !conversation.archived_at
+      ? activeConversationId : undefined;
+    uploadAttachment.mutate({ file, conversationId: activeConversationId, importConversationId });
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -8590,7 +8769,54 @@ function RunsPageForActor() {
     listedConversationMetadata?.title?.trim() ||
     currentConversationListItem?.conversation_title?.trim() ||
     (activeConversationKnown ? "未命名会话" : "新会话");
-  const currentConversationArchived = !activeConversationDenied && Boolean(activeConversation.data?.archived_at);
+  const canImportWorkspaceZip = canCreateRun && !activeConversationDenied && !currentConversationArchived &&
+    importConversation?.conversation_id === activeConversationId && importConversation.project_id === activeWorkspaceProjectId &&
+    importConversation.workspace_path === visibleWorkspaceSessionId &&
+    importConversation.workspace_path === selectedRunWorkspaceSessionId && !isConversationReadDenied(pendingZip.error);
+  const tabZipRecovery = storedZipRecovery?.key === zipRecoveryKey &&
+    storedZipRecovery.value.projectId === importProject && storedZipRecovery.value.sessionId === importSession
+    ? storedZipRecovery.value : null;
+  const serverZipRecovery = pendingZip.isSuccess && pendingZip.isFetchedAfterMount && !pendingZip.isFetching
+    ? pendingZip.data : null;
+  const zipRecovery = serverZipRecovery && serverZipRecovery.body.project_id === importProject &&
+    serverZipRecovery.body.workspace_session_id === importSession
+    ? { source: serverZipRecovery.body.source, idempotencyKey: serverZipRecovery.idempotency_key }
+    : tabZipRecovery;
+  const importUpload = attachmentDraft?.importConversationId === activeConversationId ? attachmentDraft?.attachment : undefined;
+  const emptyImportTarget = activeWorkspaceFiles.isSuccess && activeWorkspaceFiles.data.items.length === 0;
+  const importChoices = canImportWorkspaceZip && emptyImportTarget && !zipRecovery ? sourceZipChoices(importUpload,
+    visibleRuns.filter((run) => runConversationId(run) === activeConversationId &&
+      run.explicit_details.project_id === activeWorkspaceProjectId &&
+      run.explicit_details.workspace_session_id === visibleWorkspaceSessionId)) : [];
+  if (canImportWorkspaceZip && zipRecovery) {
+    importChoices.unshift({
+      id: workspaceSourceZipId(zipRecovery.source),
+      name: zipRecovery.source.kind === "upload" && importUpload?.id === zipRecovery.source.attachment_id
+        ? importUpload.filename : "上次提交的 ZIP",
+      source: zipRecovery.source, idempotencyKey: zipRecovery.idempotencyKey,
+    });
+  }
+  function rememberWorkspaceZip(attempt: SourceZipAttempt) {
+    if (!zipRecoveryKey || !importProject || !importSession) return;
+    const value = {
+      projectId: importProject,
+      sessionId: importSession,
+      ...attempt,
+    };
+    writeWorkspaceZipRecovery(zipRecoveryKey, value);
+    setStoredZipRecovery({ key: zipRecoveryKey, value });
+  }
+  function forgetWorkspaceZip({ source, idempotencyKey }: SourceZipAttempt) {
+    if (!zipRecoveryKey) return;
+    const matches = (value: WorkspaceZipRecovery | null) =>
+      value && workspaceSourceZipId(value.source) === workspaceSourceZipId(source) &&
+      value.source.sha256 === source.sha256 && value.idempotencyKey === idempotencyKey &&
+      value.projectId === importProject && value.sessionId === importSession;
+    if (matches(readWorkspaceZipRecovery(zipRecoveryKey))) writeWorkspaceZipRecovery(zipRecoveryKey, null);
+    setStoredZipRecovery((previous) => previous?.key === zipRecoveryKey && matches(previous.value) ? null : previous);
+    void queryClient.cancelQueries({ queryKey: pendingZipQueryKey, exact: true });
+    queryClient.setQueryData(pendingZipQueryKey, null);
+  }
   const currentConversationPersisted = !activeConversationDenied && Boolean(
     activeConversation.data?.created_at || listedConversationMetadata?.created_at,
   );
@@ -9885,6 +10111,22 @@ function RunsPageForActor() {
                 />
               </div>
               <div className="composer-send-row">
+                {canImportWorkspaceZip ? <WorkspaceZipImport
+                  key={JSON.stringify([activeConversationId, activeWorkspaceProjectId, visibleWorkspaceSessionId])}
+                  conversationId={activeConversationId}
+                  projectId={activeWorkspaceProjectId}
+                  sessionId={visibleWorkspaceSessionId}
+                  choices={importChoices}
+                  disabled={visibleRuns.some(runExecutionIsActive) || createRun.isPending || queueMessage.isPending}
+                  onAttempt={rememberWorkspaceZip}
+                  onFinished={forgetWorkspaceZip}
+                  onWorkspaceChange={() => {
+                    void queryClient.invalidateQueries({ queryKey: pendingZipQueryKey, exact: true });
+                    void queryClient.invalidateQueries({
+                      queryKey: ["workspace-files", activeWorkspaceProjectId, visibleWorkspaceSessionId], exact: true,
+                    });
+                  }}
+                /> : null}
                 {canStopLatestRun && latestVisibleRun ? (
                   <button
                     type="button"

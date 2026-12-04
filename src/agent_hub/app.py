@@ -1298,6 +1298,10 @@ def create_app(
                 active_database = database_factory(configured.database_url_value())
                 cleanup_callbacks.append(("database", active_database.dispose))
                 active_sessions = active_database.session_factory
+            conversation_repository = (
+                ConversationRepository(active_sessions) if active_sessions is not None else None
+            )
+            application.state.conversation_repository = conversation_repository
 
             needs_redis = (
                 rate_limiter is None
@@ -1735,7 +1739,7 @@ def create_app(
                             else application.state.admin_resource_service,
                         ).get_main_agent_config
                     ),
-                    conversation_repository=ConversationRepository(active_sessions),
+                    conversation_repository=conversation_repository,
                     conversation_queue_repository=ConversationQueueRepository(active_sessions),
                     conversation_preview_stopper=stop_conversation_preview,
                 )

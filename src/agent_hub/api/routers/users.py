@@ -23,6 +23,7 @@ from agent_hub.auth.models import (
     UsernameValidationError,
 )
 from agent_hub.auth.passwords import PasswordBackendError, PasswordValidationError
+from agent_hub.files.workspace_import import WorkspaceBusy
 
 router = APIRouter(prefix="/api/v1/users", tags=["users"], responses=BASE_ERROR_RESPONSES)
 
@@ -358,6 +359,8 @@ async def delete_user(
     _require(principal, "user:write")
     try:
         user = await service.delete_user(principal, user_id)
+    except WorkspaceBusy as error:
+        raise PublicAPIError(409, "workspace_import_pending", str(error)) from error
     except PermissionError:
         raise PublicAPIError(403, "permission_denied", "permission denied") from None
     except KeyError:
