@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from dataclasses import replace
 from pathlib import PurePosixPath
@@ -626,7 +627,7 @@ def test_service_main_scopes_projection_cache_to_one_invocation(
         raise AssertionError("maintenance fixture unexpectedly suspended")
 
     monkeypatch.setattr(service, "maintain", observe_scope)
-    monkeypatch.setattr(service.asyncio, "run", run_without_socket)
+    monkeypatch.setattr(asyncio, "run", run_without_socket)
     for _ in range(2):
         assert service.main([mode]) == 0
         assert q._projection_intent_parser.get() is None
