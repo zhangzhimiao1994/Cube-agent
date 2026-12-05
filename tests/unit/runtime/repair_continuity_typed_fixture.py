@@ -116,7 +116,14 @@ class AutoRepairRepository(RunRepository):
             info={'repair_case': self},
         ))
 
-    async def get(self, tenant_id: UUID, run_id: UUID, *, actor_id: UUID | None = None) -> RunRecord:
+    async def get(
+        self,
+        tenant_id: UUID,
+        run_id: UUID,
+        *,
+        actor_id: UUID | None = None,
+        session: AsyncSession | None = None,
+    ) -> RunRecord:
         return self.record
 
     async def latest_checkpoint(self, session: AsyncSession, *, tenant_id: UUID, run_id: UUID) -> RuntimeCheckpoint | None:

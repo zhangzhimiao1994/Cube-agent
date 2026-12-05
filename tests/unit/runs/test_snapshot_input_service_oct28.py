@@ -73,7 +73,14 @@ class HistoryRuns(RepairRepository):
     async def run_transaction(self) -> AsyncSession:
         return LockSession(self.lock)
 
-    async def get(self, tenant_id: UUID, run_id: UUID, *, actor_id: UUID | None = None) -> RunRecord:
+    async def get(
+        self,
+        tenant_id: UUID,
+        run_id: UUID,
+        *,
+        actor_id: UUID | None = None,
+        session: AsyncSession | None = None,
+    ) -> RunRecord:
         assert tenant_id == self.row.tenant_id
         return RunRepository._record(self.row) if run_id == self.row.id else record(await self.delivery.get(tenant_id, run_id))
 

@@ -373,7 +373,14 @@ class RepairRepository(RunRepository):
                 self.row.status = RunStatus.WAITING_APPROVAL.value
             self.row.version += 1
 
-    async def get(self, tenant_id: UUID, run_id: UUID, *, actor_id: UUID | None = None) -> RunRecord:
+    async def get(
+        self,
+        tenant_id: UUID,
+        run_id: UUID,
+        *,
+        actor_id: UUID | None = None,
+        session: AsyncSession | None = None,
+    ) -> RunRecord:
         assert tenant_id == TENANT_ID
         assert run_id == self.run_id
         return self._record(self.row)

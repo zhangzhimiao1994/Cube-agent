@@ -8,6 +8,7 @@ from typing import TypedDict
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_hub.api.routers.admin import InMemoryAdminResourceService
 from agent_hub.app import create_app
@@ -127,6 +128,7 @@ class PermissionSubmissionRepository(RunRepository):
         run_id: UUID,
         *,
         actor_id: UUID | None = None,
+        session: AsyncSession | None = None,
     ) -> RunRecord:
         result = await self.original.get(tenant_id, run_id)
         assert actor_id is None or actor_id == result.actor_id

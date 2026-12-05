@@ -12,6 +12,7 @@ from typing import Literal, Never, TypedDict, Unpack
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_hub.auth.models import Role
 from agent_hub.capabilities.approvals import ApprovalService, InMemoryApprovalStore
@@ -54,7 +55,14 @@ class Runs(RunRepository):
         self.waits: list[dict[str, object]] = []
         self.broad = self.exact = False
 
-    async def get(self, tenant_id: UUID, run_id: UUID, *, actor_id: UUID | None = None) -> RunRecord:
+    async def get(
+        self,
+        tenant_id: UUID,
+        run_id: UUID,
+        *,
+        actor_id: UUID | None = None,
+        session: AsyncSession | None = None,
+    ) -> RunRecord:
         return self.record
 
     async def load_authenticated_input(self, *args: object) -> _AuthenticatedInput:

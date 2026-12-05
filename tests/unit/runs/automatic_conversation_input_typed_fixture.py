@@ -92,7 +92,14 @@ class SubmissionRepository(RunRepository):
             mode=mode, status=status, idempotency_key=key, actor_role=role,
             routing_decision=None if route is None else mutable(route), enqueue=enqueue)
 
-    async def get(self, tenant_id: UUID, run_id: UUID, *, actor_id: UUID | None = None) -> RunRecord:
+    async def get(
+        self,
+        tenant_id: UUID,
+        run_id: UUID,
+        *,
+        actor_id: UUID | None = None,
+        session: AsyncSession | None = None,
+    ) -> RunRecord:
         return await self.memory.get(tenant_id, run_id)
 
 
