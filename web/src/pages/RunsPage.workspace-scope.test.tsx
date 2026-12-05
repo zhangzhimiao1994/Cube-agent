@@ -59,10 +59,15 @@ async function mount(initialId: string | null, listed: Conversation[] = []) {
 }
 
 it("waits for a complete bound scope instead of requesting default/<conversation>/files", async () => {
+  const pendingImport = vi.spyOn(api, "pendingConversationSourceZipImport").mockResolvedValue(null);
   const { detail, files, fetch } = await mount("deep-link");
   expect(files).not.toHaveBeenCalled();
+  expect(pendingImport).not.toHaveBeenCalled();
   await act(async () => detail.resolve(conversation("deep-link")));
   await waitFor(() => expect(files).toHaveBeenCalledWith("bound-project", "bound-session"));
+  await waitFor(() => expect(pendingImport).toHaveBeenCalledExactlyOnceWith(
+    "deep-link", "bound-project", "bound-session", expect.any(AbortSignal),
+  ));
   expect(files.mock.calls.every(([project, session]) => project === "bound-project" && session === "bound-session")).toBe(true);
   expect(fetch).not.toHaveBeenCalled();
 });
