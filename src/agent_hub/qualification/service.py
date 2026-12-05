@@ -19,6 +19,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from .collector import NativeLiveCollector, PGIdentityFrame, root_identity_frame
+from .configuration import reuse_projection_intent_parsing
 from .issuer import OnlineIssuer
 from .lifecycle import QualificationUnavailable, _need
 from .maintenance import MaintenanceService
@@ -132,7 +133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':'INERT'}))
         return 0
     try:
-        with reuse_policy_parsing():
+        with reuse_policy_parsing(), reuse_projection_intent_parsing():
             result = asyncio.run(maintain(recover_only=args.recover_only))
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':result}))
         return 2 if result == 'HELD_UNKNOWN' else 1 if result == 'FINALIZATION_EXPIRED' else 0

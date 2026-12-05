@@ -11,13 +11,15 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from .lifecycle import (
     QualificationUnavailable,
@@ -42,6 +44,10 @@ from .store import (
     parse_policy,
     stamp,
 )
+
+if TYPE_CHECKING:
+    from .replacement import ReplacementIntent
+
 
 CONFIGURATION_ROOTS = (
     Path("/etc/agent-hub"),
@@ -780,6 +786,36 @@ def _installation_result(
     return result
 
 
+_projection_intent_parser: ContextVar[Callable[[str, bytes], ReplacementIntent] | None] = ContextVar(
+    "qualification_projection_intent_parser", default=None
+)
+
+
+@contextmanager
+def reuse_projection_intent_parsing() -> Iterator[None]:
+    """Reuse validated immutable records within one maintenance invocation."""
+    from .replacement import parse_intent
+
+    cache = lru_cache(maxsize=2048)(parse_intent)
+    token = _projection_intent_parser.set(cache)
+    try:
+        yield
+    finally:
+        _projection_intent_parser.reset(token)
+        cache.cache_clear()
+
+
+def _parse_projection_intent(name: str, raw: bytes) -> ReplacementIntent:
+    from .replacement import parse_intent
+
+    parser = _projection_intent_parser.get()
+    if parser is None or type(name) is not str or type(raw) is not bytes or len(raw) > 16 * 1024:
+        return parse_intent(name, raw)
+    # _raw has already checked this snapshot's bytes. The full projection,
+    # completion comparison, and the independent recovery parser still run.
+    return parser(name, raw)
+
+
 def project_stable(value: ConfigurationSnapshot) -> dict[str, str]:
     """Stable identity covers three configuration trees, including directories.
 
@@ -868,14 +904,13 @@ def project_stable(value: ConfigurationSnapshot) -> dict[str, str]:
             # above. Never reapply the unrelated 131072-byte control-head cap.
             continue
         elif _REPLACEMENT_RECORD.fullmatch(name):
-            from .replacement import parse_intent
             if name.endswith('.done.json'):
                 owner_name = name.removesuffix('.done.json') + '.json'
                 owner_raw = _raw(value, (CONTROL_DIRECTORY/owner_name).as_posix())
-                intent = parse_intent(owner_name,owner_raw)
+                intent = _parse_projection_intent(owner_name, owner_raw)
                 _need(raw == intent.completion_raw,'configuration_replacement_completion')
             else:
-                parse_intent(name,raw)
+                _parse_projection_intent(name, raw)
             continue  # Dedicated bounded parser, not an unrelated 131072 cap.
         else:
             document = _object(raw, 131_072)

@@ -528,6 +528,111 @@ def test_control_directory_is_audited_not_ignored(
         q.assert_exact_delta(before, after, {})
 
 
+
+def test_projection_reuses_exact_intents_and_revalidates_live_heads(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_hub.qualification import replacement
+
+    q = api()
+    intent = replacement.make_intent("a" * 32, "control:current.json", None, b'{"fixture":1}')
+    owner = (q.CONTROL_DIRECTORY / intent.name).as_posix()
+    done = (q.CONTROL_DIRECTORY / intent.completion_name).as_posix()
+    identity = (q.CONTROL_DIRECTORY / "identity.json").as_posix()
+    frame = add_file(add_file(snapshot(), owner, intent.raw, control=True), done, intent.completion_raw, control=True)
+    stock = q.project_stable(frame)
+    calls: list[tuple[str, bytes]] = []
+    parse = replacement.parse_intent
+
+    def trace(name: str, raw: bytes) -> replacement.ReplacementIntent:
+        calls.append((name, raw))
+        return parse(name, raw)
+
+    monkeypatch.setattr(replacement, "parse_intent", trace)
+    with q.reuse_projection_intent_parsing():
+        assert q.project_stable(frame) == stock
+        reread = add_file(frame, owner, bytes(bytearray(intent.raw)), control=True)
+        assert q.project_stable(reread) == stock
+        assert calls == [(intent.name, intent.raw)]
+        with pytest.raises(QualificationUnavailable, match="configuration_replacement_completion"):
+            q.project_stable(add_file(frame, done, b"{}", control=True))
+        with pytest.raises(QualificationUnavailable, match="configuration_control_identity"):
+            q.project_stable(add_file(frame, identity, b'{"version":1}', control=True))
+        bad = add_file(frame, owner, intent.raw + b" ", control=True)
+        for _ in range(2):
+            with pytest.raises(replacement.ReplacementRejected, match="replacement_intent_digest"):
+                q.project_stable(bad)
+        assert calls[1:] == [(intent.name, intent.raw + b" ")] * 2
+    with q.reuse_projection_intent_parsing():
+        assert q.project_stable(frame) == stock
+    assert calls[-1] == (intent.name, intent.raw) and len(calls) == 4
+
+
+def test_projection_cache_skips_oversize_and_evicts_at_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_hub.qualification import replacement
+
+    q = api()
+    parse = replacement.parse_intent
+    count = 0
+
+    def trace(name: str, raw: bytes) -> replacement.ReplacementIntent:
+        nonlocal count
+        count += 1
+        return parse(name, raw)
+
+    monkeypatch.setattr(replacement, "parse_intent", trace)
+    big = replacement.make_intent("a" * 32, "control:current.json", None, b"x" * 16_384)
+    first = replacement.make_intent("a" * 32, "control:current.json", None, b"first")
+    with pytest.raises(RuntimeError, match="scope exit"), q.reuse_projection_intent_parsing():
+        q._parse_projection_intent(big.name, big.raw)
+        q._parse_projection_intent(big.name, big.raw)
+        assert count == 2
+        q._parse_projection_intent(first.name, first.raw)
+        for index in range(2048):
+            intent = replacement.make_intent("a" * 32, "control:current.json", None, str(index).encode())
+            q._parse_projection_intent(intent.name, intent.raw)
+        q._parse_projection_intent(first.name, first.raw)
+        assert count == 2052
+        raise RuntimeError("scope exit")
+    q._parse_projection_intent(first.name, first.raw)
+    q._parse_projection_intent(first.name, first.raw)
+    assert count == 2054
+
+
+
+@pytest.mark.parametrize("mode", ["--maintain", "--recover-only"])
+def test_service_main_scopes_projection_cache_to_one_invocation(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from agent_hub.qualification import service
+
+    q = api()
+    scopes = []
+
+    async def observe_scope(*, recover_only: bool = False) -> str:
+        assert recover_only is (mode == "--recover-only")
+        parser = q._projection_intent_parser.get()
+        assert parser is not None
+        scopes.append(parser)
+        return "NOT_DUE"
+
+    def run_without_socket(coroutine: Any) -> str:
+        # The fake coroutine has no suspension point or external IO.
+        try:
+            coroutine.send(None)
+        except StopIteration as done:
+            assert isinstance(done.value, str)
+            return done.value
+        finally:
+            coroutine.close()
+        raise AssertionError("maintenance fixture unexpectedly suspended")
+
+    monkeypatch.setattr(service, "maintain", observe_scope)
+    monkeypatch.setattr(service.asyncio, "run", run_without_socket)
+    for _ in range(2):
+        assert service.main([mode]) == 0
+        assert q._projection_intent_parser.get() is None
+    assert scopes[0] is not scopes[1]
+
+
 def installed_layout(*, native_receipt: bool = False) -> Any:
     """Match RootProofRepository's real two-subtree layout, not a flat fake."""
     import json
