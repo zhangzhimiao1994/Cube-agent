@@ -74,6 +74,16 @@ def test_install_packet_reuses_actual_ddl_and_closes_live_inputs_before_requal()
     assert "jsonb_build_object('schema','qualification-db-install-v1'" in sql
 
 
+def test_install_packet_requires_exactly_one_workspace_import_head() -> None:
+    sql = database_packet.render_install_sql(**_inputs()).decode("ascii")
+    guard = (
+        "SELECT count(*)=1 AND bool_and(version_num='0038_workspace_import') "
+        "FROM public.alembic_version"
+    )
+    assert guard in sql
+    assert sql.index(guard) < sql.index(database.SCHEMA_SQL)
+
+
 def test_data_cannot_escape_sql_or_create_psql_commands() -> None:
     value = _inputs()
     payload = {

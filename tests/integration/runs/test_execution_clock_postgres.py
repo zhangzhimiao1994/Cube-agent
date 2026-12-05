@@ -243,7 +243,7 @@ async def test_postgres_downgrade_refuses_recovery_state_without_mutation(
             await transaction.rollback()
     assert await snapshot() == before, "H/policy/binding/CAS/witness and every original field must survive"
     async with factory() as session:
-        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0037_execution_clock"
+        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0038_workspace_import"
         assert await session.scalar(text("SELECT to_regclass('agent_hub_run_execution_clocks')")) is not None
         assert await session.scalar(text("SELECT count(*) FROM pg_constraint WHERE conname IN "
             "('fk_execution_clock_witness', 'fk_execution_clock_original')")) == 2
@@ -269,6 +269,6 @@ async def test_postgres_empty_clock_and_null_witness_can_downgrade_then_upgrade(
             await connection.run_sync(_run_clock_ddl, clock_schema.upgrade)
             assert await session.scalar(text("SELECT to_regclass('agent_hub_run_execution_clocks')")) is not None
             assert await session.scalar(text("SELECT count(*) FROM agent_hub_run_execution_clocks")) == 0
-            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0037_execution_clock"
+            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0038_workspace_import"
         finally:
             await transaction.rollback()

@@ -313,7 +313,7 @@ def render_install_sql(
         + _condition(f"SELECT pg_get_userbyid(datdba)='{db_owner}' FROM pg_database WHERE datname=current_database()", "database_database_owner_cas_changed")
         + _condition(f"SELECT pg_get_userbyid(nspowner)='{public_owner}' AND has_schema_privilege('{app}','public','CREATE') IS {str(expected_application_create_public).lower()} FROM pg_namespace WHERE nspname='public'", "database_public_owner_cas_changed")
         + _condition(
-            "SELECT count(*)=1 AND bool_and(version_num='0037_execution_clock') FROM public.alembic_version",
+            "SELECT count(*)=1 AND bool_and(version_num='0038_workspace_import') FROM public.alembic_version",
             "database_clock_head_changed",
         )
         + _condition(
