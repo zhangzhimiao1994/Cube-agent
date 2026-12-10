@@ -102,7 +102,7 @@ describe("LoginPage", () => {
     await userEvent.type(screen.getByLabelText("Password"), "correct horse battery staple");
     await userEvent.click(screen.getByRole("button", { name: "进入工作台" }));
 
-    const composer = await screen.findByRole("form", { name: "发送消息" });
+    const composer = await screen.findByRole("form", { name: "发送消息" }, { timeout: 5_000 });
     const message = within(composer).getByRole<HTMLTextAreaElement>("textbox");
     await userEvent.type(message, "登录后的对话草稿");
     expect(message.value).toBe("登录后的对话草稿");

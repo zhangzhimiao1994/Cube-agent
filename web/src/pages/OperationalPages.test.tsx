@@ -1919,7 +1919,7 @@ describe("operational management pages", () => {
     visibleConversationRuns = [visibleRunDetail];
     render(<TestApp initialPath={`/runs/${runId}`} />);
 
-    expect(await screen.findByRole("heading", { name: "运行详情" })).not.toBeNull();
+    expect(await screen.findByRole("heading", { name: "运行详情" }, { timeout: 5_000 })).not.toBeNull();
     expect(screen.getByRole("heading", { name: "运行中" })).not.toBeNull();
     expect(screen.getByText("markdown：短视频脚本")).not.toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "暂停" }));

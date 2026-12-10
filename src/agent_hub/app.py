@@ -30,7 +30,11 @@ from agent_hub.api.errors import (
     http_exception_handler,
     public_error_handler,
 )
-from agent_hub.api.middleware import RequestBodyLimitMiddleware, SafeExceptionMiddleware
+from agent_hub.api.middleware import (
+    RequestBodyLimitMiddleware,
+    SafeExceptionMiddleware,
+    WebAssetCompressionMiddleware,
+)
 from agent_hub.api.routers import (
     admin,
     auth,
@@ -1947,6 +1951,7 @@ def create_app(
 
     application.add_exception_handler(RequestValidationError, validation_error_handler)
     application.add_middleware(RequestBodyLimitMiddleware)
+    application.add_middleware(WebAssetCompressionMiddleware)
     application.add_middleware(SafeExceptionMiddleware)
     application.router.routes.extend(system.router.routes)
     application.router.routes.extend(auth.router.routes)

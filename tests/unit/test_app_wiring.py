@@ -304,6 +304,32 @@ def test_web_ui_rejects_sibling_path_with_shared_prefix(tmp_path: Path) -> None:
     assert Path(response.path) == web_root / "index.html"
 
 
+def test_public_ui_compresses_only_asset_transfers(tmp_path: Path) -> None:
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    source = b"const counter = 0;\n" * 100
+    (assets / "index-test.js").write_bytes(source)
+    (tmp_path / "index.html").write_bytes(b"<p>Login</p>" * 100)
+    client = TestClient(create_app(settings=Settings(web_dir=tmp_path)))
+
+    gzip_asset = client.get("/assets/index-test.js", headers={"Accept-Encoding": "gzip"})
+    assert gzip_asset.headers["content-encoding"] == "gzip"
+    assert "accept-encoding" in gzip_asset.headers["vary"].lower()
+    assert gzip_asset.content == source
+
+    identity = client.get("/assets/index-test.js", headers={"Accept-Encoding": "gzip;q=0, identity"})
+    assert "content-encoding" not in identity.headers
+    assert "accept-encoding" in identity.headers["vary"].lower()
+
+    range_request = client.get(
+        "/assets/index-test.js", headers={"Accept-Encoding": "gzip", "Range": "bytes=0-14"}
+    )
+    assert range_request.status_code == 206
+    assert "content-encoding" not in range_request.headers
+    assert range_request.content == source[:15]
+    assert "content-encoding" not in client.get("/login", headers={"Accept-Encoding": "gzip"}).headers
+
+
 def test_create_app_mounts_feishu_webhook_on_main_api() -> None:
     application = create_app(
         auth_service=object(),

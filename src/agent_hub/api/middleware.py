@@ -1,9 +1,11 @@
-"""Small security-focused ASGI middleware."""
+"""Small ASGI middleware for request handling and public asset delivery."""
 
 import logging
 import re
 from uuid import uuid4
 
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -17,6 +19,55 @@ _HANDOVER_JSON_PATH = re.compile(
     r"/api/v1/runs/[^/]+/plugin-handovers(?:/[^/]+/cancel)?\Z"
 )
 _LOGGER = logging.getLogger(__name__)
+
+
+def _accepts_gzip(header: str) -> bool:
+    quality: dict[str, float] = {}
+    for entry in header.lower().split(","):
+        coding, _, parameter = entry.partition(";")
+        key, _, weight = parameter.strip().partition("=")
+        try:
+            quality[coding.strip()] = float(weight) if key.rstrip() == "q" else 1
+        except ValueError:
+            quality[coding.strip()] = 0
+    return 0 < quality.get("gzip", quality.get("*", 0)) <= 1
+
+
+class WebAssetCompressionMiddleware:
+    """Compress public JavaScript and CSS while preserving identity byte ranges."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, compresslevel=6)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "GET":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        if not path.startswith("/assets/") or not path.endswith((".js", ".css")):
+            await self.app(scope, receive, send)
+            return
+        headers = MutableHeaders(raw=list(scope["headers"]))
+        if "range" in headers:
+            await self.app(scope, receive, send)
+            return
+
+        # Starlette checks for a substring, so pass the negotiated encoding.
+        accept_encoding = ", ".join(headers.getlist("accept-encoding"))
+        headers["accept-encoding"] = "gzip" if _accepts_gzip(accept_encoding) else "identity"
+
+        async def send_asset(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response = MutableHeaders(scope=message)
+                if response.get("content-encoding") == "gzip":
+                    response["accept-ranges"] = "none"
+                    etag = response.get("etag")
+                    if etag and not etag.startswith("W/"):
+                        response["etag"] = f"W/{etag}"
+            await send(message)
+
+        await self.gzip({**scope, "headers": headers.raw}, receive, send_asset)
 
 
 class StreamAbortedError(RuntimeError):

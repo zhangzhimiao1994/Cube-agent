@@ -1,5 +1,5 @@
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { Boxes, Database, MessageSquare, Network, Radio, Settings, Wrench } from "lucide-react";
 
 import { APP_BRAND_LOGO_SRC, APP_BRAND_NAME } from "./brand";
@@ -243,7 +243,9 @@ export function AppShell() {
           </div>
         </header>
         <main className="page-surface">
-          <Outlet />
+          <Suspense fallback={<p role="status">正在加载页面…</p>}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
     </div>

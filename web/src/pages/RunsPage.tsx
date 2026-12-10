@@ -1,4 +1,5 @@
 import { resolutionTimeoutMeta } from "../lib/resolutionTimeout";
+import "../conversation-workspace.css";
 import { skipToken, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";

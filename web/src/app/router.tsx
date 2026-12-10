@@ -1,31 +1,33 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { lazy, Suspense } from "react";
 import { BrowserRouter, MemoryRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { AppShell } from "./AppShell";
 import { AuthProvider, RequireAuth } from "../auth/AuthProvider";
-import { AgentsPage } from "../pages/AgentsPage";
-import { AttachmentsPage } from "../pages/AttachmentsPage";
-import { ChannelsPage } from "../pages/ChannelsPage";
-import { ConfigPage } from "../pages/ConfigPage";
-import { EvolutionPage } from "../pages/EvolutionPage";
-import { ExecutionEnvironmentsPage } from "../pages/ExecutionEnvironmentsPage";
-import { HermesPage } from "../pages/HermesPage";
 import { LoginPage } from "../pages/LoginPage";
-import { LogsPage } from "../pages/LogsPage";
-import { MainAgentPage } from "../pages/MainAgentPage";
-import { McpPage } from "../pages/McpPage";
-import { ModelsPage } from "../pages/ModelsPage";
-import { OpenClawPage } from "../pages/OpenClawPage";
-import { ModuleHubPage } from "../pages/ModuleHubPage";
-import { RunDetailPage } from "../pages/RunDetailPage";
-import { RunsPage } from "../pages/RunsPage";
-import { SchedulesPage } from "../pages/SchedulesPage";
-import { SetupPage } from "../pages/SetupPage";
-import { SkillsPage } from "../pages/SkillsPage";
-import { UsersPage } from "../pages/UsersPage";
-import { WorkflowsPage } from "../pages/WorkflowsPage";
-import { WebsitePreviewPage } from "../pages/WebsitePreviewPage";
 import { MODULE_GROUPS } from "./navigation";
+
+const AgentsPage = lazy(() => import("../pages/AgentsPage").then((module) => ({ default: module.AgentsPage })));
+const AttachmentsPage = lazy(() => import("../pages/AttachmentsPage").then((module) => ({ default: module.AttachmentsPage })));
+const ChannelsPage = lazy(() => import("../pages/ChannelsPage").then((module) => ({ default: module.ChannelsPage })));
+const ConfigPage = lazy(() => import("../pages/ConfigPage").then((module) => ({ default: module.ConfigPage })));
+const EvolutionPage = lazy(() => import("../pages/EvolutionPage").then((module) => ({ default: module.EvolutionPage })));
+const ExecutionEnvironmentsPage = lazy(() => import("../pages/ExecutionEnvironmentsPage").then((module) => ({ default: module.ExecutionEnvironmentsPage })));
+const HermesPage = lazy(() => import("../pages/HermesPage").then((module) => ({ default: module.HermesPage })));
+const LogsPage = lazy(() => import("../pages/LogsPage").then((module) => ({ default: module.LogsPage })));
+const MainAgentPage = lazy(() => import("../pages/MainAgentPage").then((module) => ({ default: module.MainAgentPage })));
+const McpPage = lazy(() => import("../pages/McpPage").then((module) => ({ default: module.McpPage })));
+const ModelsPage = lazy(() => import("../pages/ModelsPage").then((module) => ({ default: module.ModelsPage })));
+const OpenClawPage = lazy(() => import("../pages/OpenClawPage").then((module) => ({ default: module.OpenClawPage })));
+const ModuleHubPage = lazy(() => import("../pages/ModuleHubPage").then((module) => ({ default: module.ModuleHubPage })));
+const RunDetailPage = lazy(() => import("../pages/RunDetailPage").then((module) => ({ default: module.RunDetailPage })));
+const RunsPage = lazy(() => import("../pages/RunsPage").then((module) => ({ default: module.RunsPage })));
+const SchedulesPage = lazy(() => import("../pages/SchedulesPage").then((module) => ({ default: module.SchedulesPage })));
+const SetupPage = lazy(() => import("../pages/SetupPage").then((module) => ({ default: module.SetupPage })));
+const SkillsPage = lazy(() => import("../pages/SkillsPage").then((module) => ({ default: module.SkillsPage })));
+const UsersPage = lazy(() => import("../pages/UsersPage").then((module) => ({ default: module.UsersPage })));
+const WorkflowsPage = lazy(() => import("../pages/WorkflowsPage").then((module) => ({ default: module.WorkflowsPage })));
+const WebsitePreviewPage = lazy(() => import("../pages/WebsitePreviewPage").then((module) => ({ default: module.WebsitePreviewPage })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -35,7 +37,7 @@ const queryClient = new QueryClient({
 });
 
 export function AppRoutes() {
-  return (
+  const routes = (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/setup" element={<SetupPage />} />
@@ -78,6 +80,8 @@ export function AppRoutes() {
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
+
+  return <Suspense fallback={<p role="status">正在加载页面…</p>}>{routes}</Suspense>;
 }
 
 export function AppRouter() {

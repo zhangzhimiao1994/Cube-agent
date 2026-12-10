@@ -228,8 +228,10 @@ describe("shared workspace theme", () => {
 
   it("loads between the legacy base and the conversation overrides without replacing mobile navigation", () => {
     const main = readFileSync("src/main.tsx", "utf8");
+    const conversation = readFileSync("src/pages/RunsPage.tsx", "utf8");
     expect(main.indexOf('import "./workspace-theme.css";')).toBeGreaterThan(main.indexOf('import "./styles.css";'));
-    expect(main.indexOf('import "./conversation-workspace.css";')).toBeGreaterThan(main.indexOf('import "./workspace-theme.css";'));
+    expect(main).not.toContain("conversation-workspace.css");
+    expect(conversation).toContain('import "../conversation-workspace.css";');
     const style = addStyle(theme);
     function checkScope(rules: CSSRuleList) {
       for (const rule of Array.from(rules)) {
