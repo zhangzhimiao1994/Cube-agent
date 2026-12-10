@@ -76,6 +76,21 @@ async def test_direct_final_report_cannot_fall_back_to_early_summary(
     assert list((tmp_path / "generated").rglob("*.zip"))
 
 
+async def test_test_first_passing_report_binds_actual_baseline(tmp_path: Path) -> None:
+    from agent_hub.runtime import direct_delivery_report
+
+    ctx = report_context().model_copy(update={"request": "Run existing tests first.\n" + json.dumps({"main.py": FIXED})})
+    model = Model(batch({}), REPORT)
+    runtime, backend, _, _ = runner(tmp_path, ctx, model)
+    events = [e async for e in runtime.run(ctx)]
+    artifact = next(e.artifact for e in events if e.artifact and e.artifact.producer == "main")
+    assert direct_delivery_report.valid(ctx, artifact)
+    assert artifact.content["text"] == REPORT
+    inputs = model.requests[-1].messages[-1].content
+    assert '"test_first_baseline":"passed"' in inputs and '"repair_observed":false' in inputs
+    assert backend.calls.count("project.verify") == 1
+
+
 async def test_legacy_direct_keeps_existing_model_count(tmp_path: Path) -> None:
     ctx = context()
     model = Model(batch({"main.py": FIXED}))

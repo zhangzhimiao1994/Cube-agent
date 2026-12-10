@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
@@ -242,6 +242,39 @@ class ProjectWorkspaceBundle:
     filename: str
     files: tuple[ProjectWorkspaceFile, ...]
     mime_type: str = WORKSPACE_ZIP_MIME_TYPE
+
+    def source_hashes(self) -> dict[str, str]:
+        """Hash the archived bytes and executable bit using the verifier's convention."""
+        hashes: dict[str, str] = {}
+        with zipfile.ZipFile(self.path) as archive:
+            for entry in archive.infolist():
+                if entry.filename in hashes:
+                    raise ValueError("duplicate workspace ZIP member")
+                digest = sha256(b"x\0" if (entry.external_attr >> 16) & 0o111 else b"f\0")
+                with archive.open(entry) as stream:
+                    while chunk := stream.read(65536):
+                        digest.update(chunk)
+                hashes[entry.filename] = digest.hexdigest()
+        return hashes
+
+    def select_paths(self, paths: frozenset[str]) -> ProjectWorkspaceBundle:
+        """Project the temporary archive to an exact set without changing the workspace."""
+        files = tuple(item for item in self.files if item.path in paths)
+        if not paths or {item.path for item in files} != paths:
+            raise ValueError("requested archive paths missing from workspace")
+        if len(files) != len(self.files):
+            with tempfile.NamedTemporaryFile(suffix=".zip", dir=self.path.parent, delete=False) as tmp:
+                filtered = Path(tmp.name)
+            try:
+                with zipfile.ZipFile(self.path) as source, zipfile.ZipFile(filtered, "w") as target:
+                    for entry in source.infolist():
+                        if entry.filename in paths:
+                            with source.open(entry) as member, target.open(entry, "w") as destination:
+                                shutil.copyfileobj(member, destination)
+                filtered.replace(self.path)
+            finally:
+                filtered.unlink(missing_ok=True)
+        return replace(self, files=files)
 
 
 class ProjectWorkspaceStore:

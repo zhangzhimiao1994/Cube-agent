@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -4921,6 +4921,84 @@ def _message_suggests_tool_use(message: str) -> bool:
     return any(marker in text for marker in markers)
 
 
+_ARCHIVE_NOUN = r"(?:zip|archive|压缩包|归档包)"
+_FILE_GROUP_ZH = (
+    r"(?:上述|以上|以下|列出|指定|所列|清单中|这|那)(?:的|些|几|[0-9一二两三四五六七八九十百]+)?"
+    r"\s*个?文件"
+)
+_FILE_GROUP_EN = r"(?:(?:the\s+)?(?:listed|specified|selected|above|following)|these|those)\s+files\b"
+_PACK_EN = r"(?:zip|archive|bundle|package)"
+_RESTRICT_ZH = r"(?:仅|只)(?:包含|含|放入?|收录|包括|保留)"
+_ARCHIVE_FILE_SCOPE = re.compile(
+    rf"{_ARCHIVE_NOUN}\s*(?:里|中|内)?\s*[,，]?\s*{_RESTRICT_ZH}\s*{_FILE_GROUP_ZH}"
+    rf"|{_RESTRICT_ZH}\s*{_FILE_GROUP_ZH}\s*的\s*(?:可下载\s*)?{_ARCHIVE_NOUN}"
+    rf"|{_FILE_GROUP_ZH}\s*单独\s*(?:打包|压缩|归档)"
+    rf"|\b{_PACK_EN}\s+(?:(?:(?:should|must)\s+)?(?:contain|include)s?\s+)?(?:only|just)\s+{_FILE_GROUP_EN}"
+    rf"|\b(?:only|just)\s+{_PACK_EN}\s+{_FILE_GROUP_EN}"
+    rf"|\b(?:include|put|place)\s+(?:only|just)\s+{_FILE_GROUP_EN}\s+"
+    rf"(?:in|into)\s+(?:the\s+)?(?:output\s+)?{_ARCHIVE_NOUN}\b"
+)
+
+
+def _archive_instructions(pattern: re.Pattern[str], intent: str) -> Iterator[re.Match[str]]:
+    for match in pattern.finditer(intent):
+        # An input description or negated packaging instruction has no output scope.
+        prefix = intent[max(0, match.start() - 100):match.start()].rstrip().casefold()
+        if not re.search(
+            r"(?:输入|示例|原始|导入|读取|解压|不要|禁止|不必|无需|不)"
+            r"(?:的|把|将|交付|生成|提供|包含|含|只|仅|放|\s)*$"
+            r"|\b(?:input|example|original|not|never|avoid|don't)(?:\s+the)?$",
+            prefix,
+        ):
+            yield match
+
+
+_ARCHIVE_LIST = re.compile(
+    r"(?:只|仅)(?:打包|归档)\s*"
+    rf"|{_ARCHIVE_NOUN}\s*(?:里|内|中)?\s*{_RESTRICT_ZH}\s*"
+    rf"|\b{_PACK_EN}\s+(?:only|just)\s+",
+    re.IGNORECASE,
+)
+_DELIVERY_LIST_LABEL = re.compile(
+    r"(?:交付|归档|打包)(?:(?:文件|路径)清单|以下(?:文件|路径))\s*[:：]"
+    r"|\b(?:delivery file list|files to deliver)\s*:", re.IGNORECASE,
+)
+
+
+def _explicit_archive_paths(message: str, *, include_labeled_list: bool) -> tuple[str, ...]:
+    from agent_hub.workspace_maintenance_contract import _v2_intent_text
+
+    # Preserve inline path tokens; strip quoted instructions and data as usual.
+    intent = _v2_intent_text(re.sub(r"(?<!`)`([\w./-]+)`(?!`)", r"\1", message))
+    instructions = list(_archive_instructions(_ARCHIVE_LIST, intent))
+    if include_labeled_list:
+        instructions.extend(_archive_instructions(_DELIVERY_LIST_LABEL, intent))
+    for instruction in instructions:
+        tail = intent[instruction.end():]
+        tail = re.sub(
+            r"^(?:(?:以下|这些|指定的)?(?:文件|路径)|(?:the |these )?(?:(?:following|listed) )?(?:files|paths))?"
+            r"[ \t]*[:：][ \t]*", "", tail, flags=re.IGNORECASE,
+        ).lstrip()
+        bullets = re.match(r"(?:[-*] [^\n]+(?:\n|$))+", tail)
+        if bullets:
+            line = "、".join(item[2:].strip() for item in bullets[0].splitlines())
+        else:
+            line = re.split(
+                r"[。；;!?！？\n]|\.(?=\s|$)|[,，]\s*(?:并|不含|不要|不包含|不附带|no extra\b)",
+                tail, maxsplit=1,
+            )[0]
+        line = line.strip().removesuffix(".")
+        paths = re.split(r"\s*(?:[,，、]|\s+and\s+|以及|和)\s*", line)
+        if paths and all(
+            re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", path)
+            and all(part not in (".", "..") for part in path.split("/"))
+            and ("." in path or "/" in path or path.isupper())
+            for path in paths
+        ):
+            return tuple(dict.fromkeys(paths))
+    return ()
+
+
 def _project_delivery_assessment(message: str) -> dict[str, object] | None:
     """Classify executable software requests before model routing."""
 
@@ -5032,8 +5110,15 @@ def _project_delivery_assessment(message: str) -> dict[str, object] | None:
         text,
     ):
         return None
-    if not any(marker in text for marker in action_markers) or not any(
-        marker in text for marker in software_markers
+    limited_archive = next(_archive_instructions(_ARCHIVE_FILE_SCOPE, text), None)
+    no_extras = re.search(
+        r'(?:不包含|不附带|不要包含|不要附带|不含)[^。！？!?]{0,120}(?:额外文件|其他文件)'
+        r'|(?:no|without)\s+(?:extra|additional)\s+files\b', text,
+    )
+    archive_paths = _explicit_archive_paths(message, include_labeled_list=bool(no_extras or limited_archive))
+    if not (limited_archive or archive_paths) and not (
+        any(marker in text for marker in action_markers)
+        and any(marker in text for marker in software_markers)
     ):
         return None
 
@@ -5155,11 +5240,13 @@ def _project_delivery_assessment(message: str) -> dict[str, object] | None:
             intent, flags=re.IGNORECASE | re.ASCII,
         )
     }
-    source_only_archive = (
-        'delivery_manifest.json' not in text
-        and re.search(r'(?:不包含|不附带|不要包含|不要附带|不含)[^。！？!?]{0,120}(?:额外文件|其他文件)'
-                      r'|(?:no|without)\s+(?:extra|additional)\s+files\b', text) is not None
+    source_only_archive = bool(archive_paths) or (
+        bool(limited_archive or no_extras) and 'delivery_manifest.json' not in text
     )
+    original_count = None
+    if limited_archive and (count := re.search(r"(?:上述|以上)([1-9][0-9]{0,2}|[一二三四五六七八九十])个文件", limited_archive[0])):
+        value = count[1]
+        original_count = int(value) if value.isascii() else "一二三四五六七八九十".index(value) + 1
     return {
         "project_scale": scale,
         "project_delivery": "workspace",
@@ -5173,6 +5260,8 @@ def _project_delivery_assessment(message: str) -> dict[str, object] | None:
         "critical_path_baseline_units": baseline_complexity,
         **({"archive_filename_template": next(iter(archive_templates))} if len(archive_templates) == 1 else {}),
         **({"source_only_archive": True} if source_only_archive else {}),
+        **({"archive_paths": archive_paths} if source_only_archive and archive_paths else {}),
+        **({"archive_original_count": original_count} if source_only_archive and original_count else {}),
     }
 
 

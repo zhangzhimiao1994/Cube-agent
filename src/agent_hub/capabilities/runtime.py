@@ -1124,6 +1124,17 @@ class RuntimeCapabilityGateway:
         ):
             raise RuntimeCapabilityError('project execution backend is unavailable')
         title = _optional_string(arguments, "title") or "Project Workspace"
+        archive_paths: frozenset[str] | None = None
+        if "archive_paths" in arguments:
+            requested = arguments["archive_paths"]
+            if (not isinstance(requested, (list, tuple)) or not 0 < len(requested) <= store._max_bundle_files
+                    or not all(isinstance(path, str) and 0 < len(path) <= 512 for path in requested)):
+                raise RuntimeCapabilityError("archive_paths requires a non-empty list of workspace paths")
+            archive_paths = frozenset(cast(str, path) for path in requested)
+            if len(archive_paths) != len(requested):
+                raise RuntimeCapabilityError("duplicate archive paths")
+            if arguments.get("omit_runtime_manifest") is True and "DELIVERY_MANIFEST.json" in archive_paths:
+                raise RuntimeCapabilityError("archive paths conflict with omitted manifest")
         verified_source: str | None = None
         delivery_receipt = self._project_delivery_receipts.get((tenant_id, run_id))
         generated_binding = self._generated_delivery_bindings.get((tenant_id, run_id))
@@ -1159,6 +1170,7 @@ class RuntimeCapabilityGateway:
                 python_product=python_product,
                 lockfile=lockfile,
                 omit_runtime_manifest=arguments.get("omit_runtime_manifest") is True,
+                archive_paths=archive_paths,
             ))
             try:
                 metadata, files, archive_inventory = await asyncio.shield(packaging)
@@ -1179,7 +1191,8 @@ class RuntimeCapabilityGateway:
                 raise
         except (OSError, ValueError, ProjectVerificationError) as error:
             raise RuntimeCapabilityError(str(error)) from None
-        if generated_binding is not None or python_product is not None or lockfile is not None:
+        if (generated_binding is not None or python_product is not None or lockfile is not None
+                or (archive_paths is not None and verified_source is not None)):
             try:
                 assert self._project_verification is not None
                 current_source = await self._project_verification.require_current_receipt(tenant_id, run_id)
@@ -1216,8 +1229,13 @@ class RuntimeCapabilityGateway:
         result["workspace_files"] = tuple(
             cast(Mapping[str, JsonValue], item.to_public_dict()) for item in files
         )
-        result["bundle_download_url"] = store.bundle_download_url(project_id, session_id)
-        if python_product is not None:
+        result["bundle_download_url"] = (
+            metadata.download_url if archive_paths is not None or arguments.get("omit_runtime_manifest") is True
+            else store.bundle_download_url(project_id, session_id)
+        )
+        if archive_paths is not None:
+            result["archive_source_sha256"] = archive_inventory["source_sha256"]
+        if python_product is not None and archive_paths is None:
             descriptor = python_product["descriptor"]
             if not isinstance(descriptor, Mapping):
                 raise RuntimeCapabilityError("Python product reference is invalid")
@@ -1263,49 +1281,30 @@ class RuntimeCapabilityGateway:
         python_product: Mapping[str, JsonValue] | None = None,
         lockfile: NodeLockfile | None = None,
         omit_runtime_manifest: bool = False,
+        archive_paths: frozenset[str] | None = None,
     ) -> tuple[GeneratedFileMetadata, tuple[ProjectWorkspaceFile, ...], Mapping[str, JsonValue]]:
         bundle = store.create_session_zip(tenant_id, project_id, session_id)
         files = bundle.files
         inventory: dict[str, JsonValue] = {}
         try:
-            if verified_source_sha256 is not None:
-                hashes: dict[str, str] = {}
-                with zipfile.ZipFile(bundle.path) as archive:
-                    for entry in archive.infolist():
-                        if entry.filename in hashes:
-                            raise ValueError("bundle does not match verified source")
-                        digest = hashlib.sha256(b"x\0" if (entry.external_attr >> 16) & 0o111 else b"f\0")
-                        with archive.open(entry) as stream:
-                            while chunk := stream.read(65536):
-                                digest.update(chunk)
-                        hashes[entry.filename] = digest.hexdigest()
-                bundled = hashlib.sha256(json.dumps(
-                    hashes, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-                ).encode("ascii")).hexdigest()
-                if bundled != verified_source_sha256:
-                    raise ValueError("bundle does not match verified source")
-            if omit_runtime_manifest and any(item.path == "DELIVERY_MANIFEST.json" for item in files):
-                files = tuple(item for item in files if item.path != "DELIVERY_MANIFEST.json")
-                if not files:
-                    raise ValueError("workspace has no files to deliver")
-                # Check the full workspace against its receipt before removing delivery metadata.
-                with tempfile.NamedTemporaryFile(suffix=".zip", dir=bundle.path.parent, delete=False) as temporary:
-                    filtered = Path(temporary.name)
-                try:
-                    with zipfile.ZipFile(bundle.path) as source, zipfile.ZipFile(filtered, "w") as target:
-                        for entry in source.infolist():
-                            if entry.filename != "DELIVERY_MANIFEST.json":
-                                with source.open(entry) as member, target.open(entry, "w") as destination:
-                                    shutil.copyfileobj(member, destination)
-                    filtered.replace(bundle.path)
-                finally:
-                    filtered.unlink(missing_ok=True)
-            if lockfile is not None:
+            hashes = bundle.source_hashes() if verified_source_sha256 is not None or archive_paths is not None else {}
+            if verified_source_sha256 is not None and _source_tree_digest(hashes) != verified_source_sha256:
+                raise ValueError("bundle does not match verified source")
+            if archive_paths is not None:
+                bundle = bundle.select_paths(archive_paths)
+                selected = bundle.source_hashes()
+                if selected.keys() != archive_paths or any(digest != hashes.get(path) for path, digest in selected.items()):
+                    raise ValueError("archive does not match selected source")
+                inventory["source_sha256"] = _source_tree_digest(selected)
+            elif omit_runtime_manifest:
+                bundle = bundle.select_paths(frozenset(item.path for item in files if item.path != "DELIVERY_MANIFEST.json"))
+            files = bundle.files
+            if lockfile is not None and archive_paths is None:
                 if verified_source_sha256 is None or python_product is not None:
                     raise ValueError('npm lockfile requires current Node verification')
                 lockfile.append_to(bundle.path, max_file_bytes=store._max_file_bytes,
                     max_bundle_bytes=store._max_bundle_bytes, max_bundle_files=store._max_bundle_files)
-            if python_product is not None:
+            if python_product is not None and archive_paths is None:
                 if verified_source_sha256 is None:
                     raise ValueError("Python product requires current verification")
                 from agent_hub.capabilities.python_product_bundle import append_python_product
@@ -1317,7 +1316,7 @@ class RuntimeCapabilityGateway:
                         max_file_bytes=store._max_file_bytes,
                         max_bundle_bytes=store._max_bundle_bytes,
                         max_bundle_files=store._max_bundle_files)
-            if verified_source_sha256 is not None:
+            if verified_source_sha256 is not None or archive_paths is not None:
                 with zipfile.ZipFile(bundle.path) as archive:
                     names = sorted(archive.namelist())
                 members: list[JsonValue] = []
@@ -1327,9 +1326,8 @@ class RuntimeCapabilityGateway:
                         break
                     remaining_bytes -= path_bytes
                     members.append({"path": path, **({"source_sha256": hashes[path]} if path in hashes else {})})
-                inventory = {"member_count": len(names), "members": tuple(members),
-                             "complete": len(members) == len(names)}
-                if lockfile is not None:
+                inventory.update(member_count=len(names), members=tuple(members), complete=len(members) == len(names))
+                if lockfile is not None and archive_paths is None:
                     inventory["npm_lock"] = {"path": "package-lock.json", "sha256": lockfile.sha256,
                                              "origin": "verified_npm_install"}
             metadata = generated_store.store_path(
@@ -2050,6 +2048,9 @@ def _builtin_input_schema(
                     "Example: project-{utc_timestamp}.zip. The server adds the actual timestamp."},
                 "omit_runtime_manifest": {"type": "boolean",
                     "description": "Omit the runtime's DELIVERY_MANIFEST.json from the ZIP."},
+                "archive_paths": {"type": "array", "minItems": 1, "maxItems": 512, "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "description": "Deliver exactly these workspace source paths."},
                 "presentation": {
                     "type": "string",
                     "enum": ("step_detail", "final_attachment"),
@@ -2057,6 +2058,12 @@ def _builtin_input_schema(
             },
         }
     return None
+
+
+def _source_tree_digest(hashes: Mapping[str, str]) -> str:
+    return hashlib.sha256(json.dumps(
+        hashes, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")).hexdigest()
 
 
 def _required_string(arguments: Mapping[str, JsonValue], field_name: str) -> str:

@@ -91,6 +91,11 @@ def _workspace_tool_manifest_items(
                         "type": "boolean",
                         "description": "Omit the runtime's DELIVERY_MANIFEST.json from the ZIP.",
                     },
+                    "archive_paths": {
+                        "type": "array", "minItems": 1, "maxItems": 512, "uniqueItems": True,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                        "description": "Deliver exactly these workspace source paths.",
+                    },
                     "presentation": {
                         "type": "string",
                         "enum": ("step_detail", "final_attachment"),

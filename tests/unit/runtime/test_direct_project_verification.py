@@ -10,7 +10,7 @@ import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -93,6 +93,7 @@ class Backend(RuntimeCapabilityGateway):
         self.process_results: list[SkillResult] = []
         self.availability: object = True
         self.require_verified_bundle = True
+        self.verify_command = [sys.executable, "-B", str(self.root / "main.py")]
         self.started = asyncio.Event()
         self.cancelled = asyncio.Event()
 
@@ -131,8 +132,8 @@ class Backend(RuntimeCapabilityGateway):
             }
             return payloads[self.failure]
         completed = await asyncio.to_thread(subprocess.run,
-            [sys.executable, str(self.root / "main.py")],
-            capture_output=True, text=True, timeout=5, check=False,
+            self.verify_command, cwd=self.root,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=False,
         )
         result = SkillResult(
             exit_code=completed.returncode, stdout=completed.stdout,
@@ -237,6 +238,108 @@ def capture_delivery_deadline(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 
     monkeypatch.setattr(direct, "deadline_from_routing", capture)
     return deadlines
+
+
+@pytest.mark.parametrize("initial_value,expected_exits", [(1, [1, 0]), (2, [0])])
+@pytest.mark.parametrize("embedded", [True, False])
+async def test_explicit_test_first_runs_original_before_repair(
+    tmp_path: Path, initial_value: int, expected_exits: list[int], embedded: bool,
+) -> None:
+    original = {
+        "main.py": ("import runpy\nfrom pathlib import Path\n"
+                    "runpy.run_path(str(Path(__file__).parent / 'tests/test_value.py'))\n"),
+        "value.py": f"value = {initial_value}\n",
+        "tests/test_value.py": "from value import value\n",
+    }
+    request = "请先把用户场景写成验收测试，在保留原实现的情况下运行 project.verify，依据失败输出修复并复验。"
+    ctx = context(request=request + ("\n" + json.dumps(original) if embedded else ""))
+    checks = original["tests/test_value.py"] + "assert value == 2, 'baseline value differs'\n"
+    fixed = {"value.py": "value = 2\n"}
+    model = Model(batch({**fixed, "tests/test_value.py": checks}), batch(fixed))
+    runtime, backend, _, _ = runner(tmp_path, ctx, model)
+    if not embedded:
+        for name, body in original.items():
+            target = backend.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body.encode())
+    events = [event async for event in runtime.run(ctx)]
+    delivery = events[-1].payload["workspace_delivery"]
+    assert isinstance(delivery, Mapping)
+    history = delivery["verification_history"]
+    assert isinstance(history, Mapping)
+    assert delivery["test_first_baseline"] == ("failed" if initial_value == 1 else "passed")
+    assert [result.exit_code for result in backend.process_results] == expected_exits
+    assert history["repair_observed"] is (initial_value == 1)
+    assert len(model.requests) == len(expected_exits)
+    if initial_value == 1:
+        assert "AssertionError: baseline value differs" in model.requests[-1].messages[-1].content
+    assert backend.calls.count("workspace.bundle") == 1
+    assert (backend.root / "tests/test_value.py").read_bytes() == checks.encode()
+
+
+@pytest.mark.parametrize("new_project", [True, False])
+async def test_test_first_existing_suite_and_new_node_package(tmp_path: Path, new_project: bool) -> None:
+    import shutil
+
+    node = shutil.which("node.exe" if sys.platform == "win32" else "node")
+    if not node:
+        pytest.skip("Node.js required")
+    request = "新建项目，请先写测试，再按结果实现。" if new_project else "保留原实现，先跑现有测试，再依据诊断修复。"
+    script = "const assert = require('node:assert/strict'); assert.equal(require('../answer.cjs'), 42);"
+    files = {"tests/answer.test.cjs": script, "package.json": '{"scripts":{"test":"node --test"}}'}
+    model = Model(batch({**files, "answer.cjs": "module.exports = 42;"} if new_project else {}),
+                  batch({"answer.cjs": "module.exports = 42;"}))
+    ctx = context(request=request)
+    runtime, backend, _, _ = runner(tmp_path, ctx, model)
+    if new_project:
+        backend.root.mkdir(parents=True)
+        (backend.root / "README.md").write_bytes(b"New package")
+    else:
+        files["answer.cjs"] = "module.exports = 0;"
+        for path, body in files.items():
+            target = backend.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body.encode())
+    # Use the actual node test runner on the workspace, including its package manifest.
+    run_tests = ("require('child_process').execFileSync(process.execPath,"
+                 "require('./package.json').scripts.test.split(' ').slice(1),{stdio:'inherit'})")
+    backend.verify_command = [node, "-e", run_tests]
+    events = [event async for event in runtime.run(ctx)]
+    assert [r.exit_code for r in backend.process_results] == [1, 0]
+    delivery = events[-1].payload["workspace_delivery"]
+    assert isinstance(delivery, Mapping)
+    history = delivery["verification_history"]
+    assert isinstance(history, Mapping) and history["repair_observed"] is True
+    assert (backend.root / "tests/answer.test.cjs").read_bytes() == script.encode()
+
+
+@pytest.mark.parametrize("weaken", [{"tests/test_example.py": "pass"}, {"package.json": "{}"}])
+async def test_test_first_failed_baseline_keeps_tests_and_controls(tmp_path: Path, weaken: dict[str, str]) -> None:
+    original = {"main.py": BROKEN, "package.json": '{"scripts":{"test":"node --test"}}'}
+    ctx = context(request="Write tests first on the original implementation.\n" + json.dumps(original))
+    checks = "assert 1 == 2"
+    model = Model(batch({"tests/test_example.py": checks}), batch({"main.py": FIXED, **weaken}))
+    runtime, backend, _, _ = runner(tmp_path, ctx, model)
+    with pytest.raises(RuntimeExecutionError, match="frozen tests or verification controls"):
+        _ = [event async for event in runtime.run(ctx)]
+    assert (backend.root / "main.py").read_bytes() == BROKEN.encode()
+    assert (backend.root / "tests/test_example.py").read_bytes() == checks.encode()
+    assert backend.calls.count("project.verify") == 1 and "workspace.bundle" not in backend.calls
+
+
+async def test_existing_suite_pass_does_not_skip_requested_new_feature(tmp_path: Path) -> None:
+    original = {"main.py": "from answer import answer\nassert answer >= 1\n", "answer.py": "answer = 1\n"}
+    ctx = context(request="Run existing tests first, then implement the new default of two.\n" + json.dumps(original))
+    model = Model(batch({}), batch({"answer.py": "answer = 2\n"}))
+    runtime, backend, _, _ = runner(tmp_path, ctx, model)
+    events = [e async for e in runtime.run(ctx)]
+    delivery = events[-1].payload["workspace_delivery"]
+    assert (backend.root / "answer.py").read_bytes() == b"answer = 2\n"
+    assert [r.exit_code for r in backend.process_results] == [0, 0]
+    assert isinstance(delivery, Mapping) and delivery["test_first_baseline"] == "passed"
+    history = delivery["verification_history"]
+    assert isinstance(history, Mapping) and history["repair_observed"] is False
+    assert backend.calls.count("workspace.bundle") == 1
 
 
 async def test_direct_diagnostic_read_repairs_known_failure_before_verified_bundle(tmp_path: Path) -> None:
@@ -526,6 +629,96 @@ async def test_direct_diagnostic_read_approval_cold_resume_does_not_replay_old_e
         assert archive.read("README.md").decode("utf-8") == fixed
 
 
+async def test_test_first_verify_and_bundle_approvals_resume_without_rewriting(tmp_path: Path) -> None:
+    from agent_hub.runtime.action_direct import ActionApprovedDirectRuntime
+    from agent_hub.runtime.contracts import Artifact, RunEvent, RuntimeCheckpoint
+    from agent_hub.runtime.worker_execution import worker_runtime_events
+    from tests.unit.capabilities.test_scoped_read import project_path
+    from tests.unit.capabilities.test_verification_cold_recovery import Fixture
+    from tests.unit.runtime.test_action_admission_helper import Policy as ApprovalPolicy
+
+    fixture = Fixture(tmp_path, failed=True)
+    fixture.db.row.routing_decision.update({"project_scale": "small", "project_delivery": "workspace",
+                                            "artifact_strategy": "workspace_bundle"})
+    root = fixture.root / project_path()
+    original = "module.exports = 1;"
+    repaired = "module.exports = 2;"
+    checks = "require('node:assert/strict').equal(require('../value.cjs'), 2);"
+    fixture.db.row.request = ("Write acceptance tests first on the original implementation.\n"
+                              + json.dumps({"value.cjs": original}))
+    policy = ApprovalPolicy()
+    policy.allowed.update({"read", "write"})
+    calls = []
+    observed = []
+    published: dict[UUID, Artifact] = {}
+
+    class BackendWithObservations(RuntimeCapabilityGateway):
+        async def execute(self, *, name: str, idempotency_key: str, **kwargs: Any) -> Any:
+            calls.append((name, idempotency_key))
+            if name == "project.verify":
+                observed.append(((root / "value.cjs").read_text(), (root / "tests/value.test.cjs").read_text()))
+                fixture.executor.failed = observed[-1][0] == original
+            return await super().execute(name=name, idempotency_key=idempotency_key, **kwargs)
+
+    model = Model(batch({"value.cjs": repaired, "tests/value.test.cjs": checks}), batch({"value.cjs": repaired}))
+
+    async def step(checkpoint: RuntimeCheckpoint | None) -> RunEvent:
+        backend = BackendWithObservations(skill_store_dir=tmp_path / "skills", project_workspace_dir=fixture.root,
+            generated_artifact_dir=tmp_path / "generated", run_repository=fixture.runs,
+            project_executor=fixture.executor, receipt_repository=fixture.db.repository(),
+            artifact_repository=fixture.artifacts)
+        runtime = ActionApprovedDirectRuntime(model, logical_model="main", capability_gateway=backend,
+            artifact_repository=fixture.artifacts, harness_tool_gateway=HarnessToolGateway(
+                backend, policy_gateway=policy, require_actor_identity=True))
+        ctx = fixture.context().model_copy(update={"checkpoint": checkpoint, "token_budget": 50_000,
+                                                  "artifacts": tuple(published.values())})
+        if checkpoint:
+            await runtime.restore_checkpoint(checkpoint)
+        async with worker_runtime_events(runtime, ctx, worker_id=fixture.db.row.worker_id) as stream:
+            events = [event async for event in stream]
+        published.update({e.artifact.id: e.artifact for e in events if e.artifact})
+        return events[-1]
+
+    verify = (await step(None)).checkpoint
+    assert verify and verify.state["tool_name"] == "project.verify" and not observed
+    assert (root / "value.cjs").read_text() == original
+    assert (root / "tests/value.test.cjs").read_text() == checks
+    fixture.db.new_lease()
+    policy.allowed.add("run")
+    saved_calls = list(calls)
+    test_path = root / "tests/value.test.cjs"
+    test_path.write_bytes(b"changed while waiting")
+    with pytest.raises(RuntimeExecutionError, match="preparation context changed"):
+        await step(verify)
+    test_path.write_bytes(checks.encode())
+    permissions = fixture.db.row.routing_decision["requested_permissions"]
+    permissions.remove("network.read")
+    with pytest.raises(RuntimeExecutionError):
+        await step(verify)
+    permissions.append("network.read")
+    assert calls == saved_calls and not observed
+    bundle = (await step(verify)).checkpoint
+    assert bundle and bundle.state["tool_name"] == "workspace.bundle"
+    assert observed == [(original, checks), (repaired, checks)]
+    before = list(calls)
+    fixture.db.new_lease()
+    policy.allowed.add("create")
+    final = await step(bundle)
+    assert final.kind is EventKind.RUNTIME_COMPLETED
+    delivery = final.payload["workspace_delivery"]
+    assert isinstance(delivery, Mapping)
+    history = delivery["verification_history"]
+    assert isinstance(history, Mapping)
+    attempts = history["attempts"]
+    assert isinstance(attempts, (tuple, list)) and len(attempts) == 2
+    failed, passed = attempts
+    assert isinstance(failed, Mapping) and failed["status"] == "failed"
+    assert isinstance(passed, Mapping) and passed["status"] == "passed"
+    assert failed["failure_receipt_sha256"] and passed["repairs_attempt"] == 1
+    assert calls[:-1] == before and calls[-1][0] == "workspace.bundle"
+    assert len(set(calls)) == len(calls) and len(model.requests) == 2
+
+
 async def test_direct_repairs_same_workspace_from_shared_diagnostic_before_bundle(
     tmp_path: Path,
 ) -> None:
@@ -603,7 +796,8 @@ class NodeFixtureExecutor:
                   / "sessions" / invocation.session_id)
         work = self.execution_root / invocation.execution_id
         await asyncio.to_thread(shutil.copytree, source, work)
-        npm, node = shutil.which("npm.cmd" if sys.platform == "win32" else "npm"), shutil.which("node")
+        npm = shutil.which("npm.cmd" if sys.platform == "win32" else "npm")
+        node = shutil.which("node.exe" if sys.platform == "win32" else "node")
         assert npm is not None and node is not None
         versions = {}
         for name, executable in (("node", node), ("npm", npm)):
@@ -635,7 +829,13 @@ class NodeFixtureExecutor:
         return SkillResult(exit_code=0, stdout=json.dumps(report), stderr="", timed_out=False)
 
 
-async def test_direct_node_delivery_passes_real_source_receipt_and_bundle_gate(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("test_first", "archive_kind"),
+    [(False, None), (True, None), (True, "named"), (False, "counted")],
+)
+async def test_direct_node_delivery_passes_real_source_receipt_and_bundle_gate(
+    tmp_path: Path, test_first: bool, archive_kind: str | None,
+) -> None:
     ctx = context()
     root = tmp_path / "workspace"
     executor = NodeFixtureExecutor(root, tmp_path / "executions")
@@ -657,18 +857,47 @@ async def test_direct_node_delivery_passes_real_source_receipt_and_bundle_gate(t
     )
     broken = "require('node:assert/strict').equal(1, 2, 'F01_NODE_FAILURE');\n"
     fixed = "require('node:assert/strict').equal(2, 2); console.log('F01_NODE_PASS');\n"
-    model = Model(batch({
+    sources = {
         "package.json": json.dumps({"name": "direct-fixture", "version": "1.0.0",
                                     "scripts": {"build": "node build.cjs", "test": "node main.cjs"}}),
         "build.cjs": "console.log('F01_BUILD_PASS');\n", "main.cjs": broken,
-    }), batch({"main.cjs": fixed}))
+    }
+    archive_paths: list[str] = []
+    documentation = {"README.md": "Run npm run build and npm test.\n"}
+    if test_first:
+        sources.update({"main.cjs": "require('./tests/units.test.cjs');", "units.cjs": "exports.double = n => n;"})
+        ctx = ctx.model_copy(update={"request": "Add tests first on the original implementation.\n" + json.dumps(sources)})
+        test_file = "require('node:assert/strict').equal(require('../units.cjs').double(3), 6, 'F01_NODE_FAILURE');"
+        repair = {"units.cjs": "exports.double = n => n * 2;"}
+        batches = [batch({**repair, "tests/units.test.cjs": test_file}), batch(repair)]
+        if archive_kind == "named":
+            archive_paths = ["README.md", "build.cjs", "main.cjs", "package.json", "tests/units.test.cjs", "units.cjs"]
+            ctx = ctx.model_copy(update={"routing_decision": {**ctx.routing_decision,
+                "source_only_archive": True, "archive_paths": archive_paths}})
+            batches.append(batch(documentation))
+        model = Model(*batches)
+    elif archive_kind == "counted":
+        original_files = {**sources, **documentation}
+        archive_paths = sorted(original_files)
+        ctx = ctx.model_copy(update={
+            "request": "Deliver a ZIP with only the four original files.\n" + json.dumps(original_files),
+            "routing_decision": {**ctx.routing_decision, "source_only_archive": True, "archive_original_count": 4},
+        })
+        model = Model(batch(sources), batch(documentation), batch({"main.cjs": fixed}))
+    else:
+        model = Model(batch(sources), batch({"main.cjs": fixed}))
     policy = Policy(ctx, CapabilityStatus.ALLOWED)
     shared = HarnessToolGateway(backend, policy_gateway=policy, require_actor_identity=True)
     runtime = DirectRuntime(model, logical_model="main", capability_gateway=backend,
                             harness_tool_gateway=shared)
     events = [event async for event in runtime.run(ctx)]
     assert events[-1].kind is EventKind.RUNTIME_COMPLETED
-    assert calls.count("project.verify") == len(executor.invocations) == len(model.requests) == 2
+    assert calls.count("project.verify") == len(executor.invocations) == 2
+    assert len(model.requests) == (3 if archive_kind else 2)
+    if archive_kind:
+        correction = 2 if test_first else 1
+        assert any('"missing_archive_paths":["README.md"]' in message.content
+                   for message in model.requests[correction].messages)
     assert calls.count("workspace.bundle") == 1 and calls[-1] == "workspace.bundle"
     assert [report["status"] for report in executor.reports] == ["failed", "passed"]
     assert any("F01_NODE_FAILURE" in message.content for message in model.requests[1].messages)
@@ -682,7 +911,16 @@ async def test_direct_node_delivery_passes_real_source_receipt_and_bundle_gate(t
     archives = list((tmp_path / "generated").rglob("*.zip"))
     assert len(archives) == 1
     with zipfile.ZipFile(archives[0]) as archive:
-        assert archive.read("main.cjs").decode("utf-8") == fixed
+        if archive_kind:
+            assert sorted(archive.namelist()) == archive_paths
+            assert archive.read("README.md") == b"Run npm run build and npm test.\n"
+        if test_first:
+            assert archive.read("units.cjs").decode() == repair["units.cjs"]
+            assert archive.read("tests/units.test.cjs").decode() == test_file
+            assert delivery["test_first_baseline"] == "failed"
+            assert [c["phase"] for c in executor.reports[0]["checks"]] == ["install", "build", "test"]
+        else:
+            assert archive.read("main.cjs").decode("utf-8") == fixed
     source = root / str(ctx.tenant_id) / "projects" / "direct-node" / "sessions" / "same-task"
     (source / "DELIVERY_MANIFEST.json").write_text("{}", encoding="utf-8")
     # Every delivered file, including metadata, is bound to the verified source.

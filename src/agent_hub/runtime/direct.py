@@ -43,7 +43,7 @@ from agent_hub.models.types import (
     TokenUsage,
 )
 from agent_hub.plugins.contracts import plugin_package_generation_guidance
-from agent_hub.runtime import direct_delivery_report, hybrid_delivery_report
+from agent_hub.runtime import direct_delivery_report, direct_test_first, hybrid_delivery_report
 from agent_hub.runtime.adaptive_budget import deadline_from_routing
 from agent_hub.runtime.contracts import (
     Artifact,
@@ -1049,6 +1049,28 @@ def _is_workspace_project_delivery(context: TaskContext) -> bool:
              or context.routing_decision.get("project_scale")
              in {"small", "medium", "large", "ultra"})
     )
+
+
+def _required_archive_paths(context: TaskContext) -> tuple[str, ...] | None:
+    if context.routing_decision.get("source_only_archive") is not True:
+        return None
+    listed = context.routing_decision.get("archive_paths")
+    if listed is not None:
+        if not isinstance(listed, (tuple, list)) or not all(isinstance(path, str) for path in listed):
+            _raise_execution_error("invalid archive path list")
+        return tuple(cast(Sequence[str], listed))
+    count = context.routing_decision.get("archive_original_count")
+    if type(count) is int and count > 0:
+        _, originals = direct_test_first.split_request(context.request)
+        if len(originals) == count:
+            return tuple(path for path in originals if path != "DELIVERY_MANIFEST.json")
+    return None
+
+
+def _test_first_delivery(context: TaskContext) -> bool:
+    # Managed original/generated contracts own their frozen tests and native baseline.
+    return (_is_workspace_project_delivery(context) and not _original_project_policy(context)
+            and not generated_history_selected(context) and direct_test_first.requested(context.request))
 
 
 def _diagnostic_workspace_reads(context: TaskContext) -> bool:
@@ -2174,20 +2196,70 @@ class DirectRuntime:
         if not changed:
             _raise_execution_error("workspace batch made no progress")
 
+    async def _prepare_test_first_baseline(
+        self, context: TaskContext, *, deadline: float, known_files: dict[str, str],
+    ) -> dict[str, str]:
+        # The action gateway journals this initial inventory as well as the writes.
+        # A resumed worker therefore reconstructs the same baseline from its journal.
+        listing = await self._execute_workspace_capability(
+            context, name="workspace.list", arguments={}, deadline=deadline,
+            idempotency_key=f"direct-baseline-list-{context.run_id.hex}",
+        )
+        try:
+            known_files.update(direct_test_first.inventory(listing))
+        except (TypeError, ValueError) as error:
+            raise RuntimeExecutionError(str(error)) from None
+        _, originals = direct_test_first.split_request(context.request)
+        if originals:
+            normalized = _normalized_workspace_bundle({"files": originals})
+            if (normalized is None or normalized["files"] != originals
+                    or "DELIVERY_MANIFEST.json" in originals):
+                _raise_execution_error("invalid original project file map")
+        missing = {}
+        for path, content in originals.items():
+            if path not in known_files:
+                missing[path] = content
+            elif known_files[path] != direct_test_first.digest(content):
+                _raise_execution_error("original project conflicts with current workspace")
+        if direct_test_first.needs_original(context.request) and not (known_files or missing):
+            _raise_execution_error("test-first verification requires original implementation")
+        if missing:
+            await self._write_workspace_batch(context, _WorkspaceBatch(missing, False, "", ""),
+                                              known_files=known_files, deadline=deadline)
+        return originals
+
     async def _finish_workspace_delivery(
         self,
         context: TaskContext,
         *,
         known_files: Mapping[str, str],
         deadline: float,
+        intended_paths: Iterable[str] | None = None,
+        verify_only: bool = False,
         verification_attempt: int = 1,
         verification_required: bool | None = None,
         verification_trace: _WorkspaceVerificationTrace | None = None,
     ) -> Mapping[str, JsonValue]:
         if self._cancel_requested:
             raise asyncio.CancelledError
+        source_only_archive = context.routing_decision.get("source_only_archive") is True
+        selection: dict[str, JsonValue] = {}
+        if source_only_archive and not verify_only:
+            _, originals = direct_test_first.split_request(context.request)
+            # The test-first inventory can include unrelated existing files. Its
+            # caller supplies only baseline inputs and accepted batch paths here.
+            required = _required_archive_paths(context)
+            if required is None:
+                selected = set(originals).union(known_files if intended_paths is None else intended_paths)
+                selected.discard("DELIVERY_MANIFEST.json")
+            else:
+                selected = set(required)
+            paths = tuple(sorted(selected))
+            if not paths:
+                _raise_execution_error("limited archive has no source paths")
+            selection = {"archive_paths": paths, "omit_runtime_manifest": "DELIVERY_MANIFEST.json" not in selected}
         if (
-            not _original_project_policy(context)
+            not source_only_archive and not _original_project_policy(context)
             and not generated_history_selected(context)
             and context.routing_decision.get("replace_workspace_files") is True
             and _workspace_file_set_is_authoritative(known_files)
@@ -2211,8 +2283,7 @@ class DirectRuntime:
             separators=(",", ":"),
         )
         manifest_sha256 = hashlib.sha256(manifest.encode("utf-8")).hexdigest()
-        source_only_archive = context.routing_decision.get("source_only_archive") is True
-        if not source_only_archive:
+        if selection.get("omit_runtime_manifest") is not True:
             await self._execute_workspace_capability(
                 context,
                 name="workspace.write_text",
@@ -2230,6 +2301,10 @@ class DirectRuntime:
                 verification_trace=verification_trace,
                 verification_evidence=verification_evidence,
             )
+        if verify_only:
+            if verification is None:
+                _raise_execution_error("test-first baseline receipt unavailable")
+            return verification
         archive_filename = context.routing_decision.get("archive_filename_template")
         result = await self._execute_workspace_capability(
             context,
@@ -2238,7 +2313,7 @@ class DirectRuntime:
                 "title": "Direct Project Workspace",
                 "filename": archive_filename if isinstance(archive_filename, str) else "direct-project.zip",
                 "presentation": "final_attachment",
-                **({"omit_runtime_manifest": True} if source_only_archive else {}),
+                **selection,
             },
             idempotency_key=f"direct-bundle-{context.run_id.hex}-{manifest_sha256[:16]}",
             deadline=deadline,
@@ -2756,6 +2831,19 @@ class DirectRuntime:
         if python_history_selected(context) and python_original_failed(context):
             failed_source_digests.add(_workspace_source_digest(known_files, context))
         workspace_contents: dict[str, str] = {}
+        test_first = _test_first_delivery(context)
+        baseline_pending = test_first
+        passed_baseline: Mapping[str, JsonValue] | None = None
+        required_archive_files = set(_required_archive_paths(context) or ()) - {"DELIVERY_MANIFEST.json"}
+        followup_change = test_first and direct_test_first.requests_followup_change(context.request)
+        write_tests = test_first and direct_test_first.needs_new_tests(context.request)
+        original_hashes: dict[str, str] = {}
+        if test_first:
+            if not verification_enabled:
+                _raise_execution_error("test-first verification requires project.verify")
+            workspace_contents.update(await self._prepare_test_first_baseline(
+                context, deadline=deadline, known_files=known_files))
+            original_hashes = known_files.copy()
         initial_token_limit = context.token_budget
         active_token_limit = _workspace_delivery_token_limit(
             context,
@@ -2818,6 +2906,16 @@ class DirectRuntime:
                 if batch.files and (prerequisite_manifest_read != known_files.get("package.json")
                                     or set(batch.files) != {"package.json"}):
                     raise _WorkspacePrerequisiteBlocked(prerequisite_feedback)
+            if baseline_pending:
+                staged = direct_test_first.stage_baseline(batch.files, original=original_hashes, write_tests=write_tests)
+                test_hashes = {**known_files, **{p: direct_test_first.digest(s) for p, s in staged.items()}}
+                tests_ready = not write_tests or any(direct_test_first.is_test(p) and sha != original_hashes.get(p)
+                                                     for p, sha in test_hashes.items())
+                batch = replace(batch, files=staged, complete=batch.complete and tests_ready, summary="")
+            elif test_first:
+                if any((direct_test_first.is_test(p) or direct_test_first.verification_control(p) or p == "ACCEPTANCE.json")
+                       and known_files.get(p) != direct_test_first.digest(s) for p, s in batch.files.items()):
+                    _raise_execution_error("test-first repair changed frozen tests or verification controls")
             changed_files = sum(known_files.get(path) != hashlib.sha256(content.encode("utf-8")).hexdigest()
                                 for path, content in batch.files.items())
             if validation_failures and not changed_files and batch.complete:
@@ -2852,6 +2950,23 @@ class DirectRuntime:
                 path for path, content in batch.files.items()
                 if known_files.get(path) == hashlib.sha256(content.encode("utf-8")).hexdigest()
             )
+            missing_archive_paths: list[str] = []
+            if batch.complete and validation_code is None and not (baseline_pending and followup_change):
+                unacknowledged = required_archive_files.difference(known_files)
+                if unacknowledged:
+                    inventory = await self._execute_workspace_capability(
+                        context, name="workspace.list", arguments={}, deadline=deadline,
+                        idempotency_key=f"direct-archive-list-{context.run_id.hex}-{read_attempt}",
+                    )
+                    try:
+                        current_files = direct_test_first.inventory(inventory)
+                    except (TypeError, ValueError):
+                        _raise_execution_error("required archive member inventory is unavailable")
+                    missing_archive_paths = sorted(unacknowledged.difference(current_files))
+            verify_baseline_only = baseline_pending and (followup_change or bool(missing_archive_paths))
+            if missing_archive_paths and not verify_baseline_only:
+                batch = replace(batch, complete=False, summary="")
+                completion_only = False
             failed_completion = False
             if batch.complete and validation_code is None and verification_enabled:
                 source_digest = _workspace_source_digest(known_files, context)
@@ -2929,15 +3044,23 @@ class DirectRuntime:
             if batch.summary and validation_code is None and not failed_completion:
                 summaries.append(batch.summary)
             if batch.complete and validation_code is None and not failed_completion:
+                delivery: Mapping[str, JsonValue] | None = None
+                verify_only = verify_baseline_only
                 if verification_enabled:
                     verification_attempt += 1
                 try:
                     delivery = await self._finish_workspace_delivery(
                         context, known_files=known_files, deadline=deadline,
+                        intended_paths=workspace_contents.keys() if test_first else known_files.keys(),
+                        verify_only=verify_only,
                         verification_attempt=verification_attempt,
                         verification_required=verification_enabled,
                         verification_trace=verification_trace,
                     )
+                    if verify_only:
+                        passed_baseline = delivery
+                        baseline_pending = False
+                        delivery = None
                 except _WorkspaceDraftRejected as error:
                     draft_feedback = error.feedback
                     observation = cast(Mapping[str, JsonValue], draft_feedback['generated_draft_rejection'])
@@ -2967,6 +3090,7 @@ class DirectRuntime:
                     error.__context__ = None
                     error.__cause__ = None
                 except _WorkspaceVerificationFailure as error:
+                    baseline_pending = False
                     draft_feedback = None
                     prerequisite_feedback = None
                     verification_failure = error.result
@@ -2975,9 +3099,14 @@ class DirectRuntime:
                     error.__traceback__ = None
                     error.__context__ = None
                     error.__cause__ = None
-                else:
+                if delivery is not None:
                     report_binding: Mapping[str, JsonValue] | None = None
                     summary = "\n".join(summaries) or "Project workspace completed."
+                    if test_first:
+                        baseline_passed = baseline_pending or passed_baseline is not None
+                        delivery = {**delivery, "test_first_baseline": "passed" if baseline_passed else "failed"}
+                        if baseline_passed:
+                            summary += "\nThe requested baseline verification passed on its first execution."
                     if direct_delivery_report.selected(context):
                         try:
                             observed = direct_delivery_report.evidence(context, delivery)
@@ -3072,6 +3201,7 @@ class DirectRuntime:
                     "written_file_count": len(known_files),
                     **({"written_files": written_manifest} if written_manifest is not None else {}),
                     "continuation": batch.continuation,
+                    **({"missing_archive_paths": missing_archive_paths} if missing_archive_paths else {}),
                     **({"validation_error": "no_progress"} if no_progress_feedback else {}),
                     **({"validation_error": next(iter(validation_failures))} if validation_failures else {}),
                 },
@@ -3154,6 +3284,17 @@ class DirectRuntime:
                 ))
             elif protected_feedback:
                 progress_message = ModelMessage(role='user', content=protected_feedback + 'Progress: ' + progress_payload)
+            elif passed_baseline is not None:
+                progress_message = ModelMessage(role="user", content=cast(str, progress_message.content)
+                    + "\nThe baseline passed project.verify. "
+                    + ("Implement the subsequent requested change. " if followup_change else
+                       "Preserve the verified implementation and provide the remaining required deliverables. ")
+                    + "Mark complete for verification with the same tests. Baseline source SHA-256: "
+                    + str(passed_baseline["source_sha256"]))
+            if baseline_pending:
+                progress_message = ModelMessage(role="user", content=cast(str, progress_message.content)
+                    + "\nStage the requested executable tests against the original implementation. "
+                      "Mark complete when the baseline is ready. Implementation edits are deferred.")
             progress_message = ModelMessage(role="user", content=cast(str, progress_message.content) + (
                 '\nReturn only {"workspace_batch":{"files":{"safe/relative/path":"full UTF-8 contents"},'
                 '"complete":true,"continuation":""},"summary":"delivery summary"}. '
@@ -3161,6 +3302,10 @@ class DirectRuntime:
                 'complete=false and a nonempty continuation. Preserve frozen controls and prior valid files.'
                 ' The written_files manifest acknowledges stored bytes, not passing verification or authority. '
                 'Its entries may be a recent subset when entries_complete=false; omitted files still exist.'
+                + (' The requested ZIP is missing the files listed in missing_archive_paths. '
+                   'Create the missing deliverables before marking complete. Preserve the frozen tests, '
+                   'acceptance criteria and dependency controls. This observation grants no new authority.'
+                   if missing_archive_paths else '')
                 + (' The prior batch made no progress: its files/reads were already acknowledged. '
                    'Correct that in this same task: write the remaining or corrected required files, or '
                    'submit complete=true when ready for actual project.verify. Do not repeat unchanged '
@@ -3443,7 +3588,12 @@ class DirectRuntime:
             if context.checkpoint is not None:
                 raise RuntimeExecutionError("runtime checkpoint was not restored")
 
-            if _should_emit_project_scale_direct_artifact(context):
+            test_first = _test_first_delivery(context)
+            run_existing = test_first and not direct_test_first.needs_new_tests(context.request)
+            if test_first and not self._project_verification_enabled(context) and not (
+                    hybrid_delivery_report.selected(context) and self._capability_gateway is None):
+                _raise_execution_error("test-first verification requires project.verify")
+            if _should_emit_project_scale_direct_artifact(context) and not test_first:
                 workspace_bundle = _project_scale_workspace_bundle_payload(context.request)
                 deliverable_quality = project_scale_artifact_deliverable_quality()
                 agent_standard_verification = project_scale_artifact_agent_standard_verification()
@@ -3737,6 +3887,7 @@ class DirectRuntime:
                 response = completion.response
                 if workspace_entry and (response.tool_calls or response.text is None
                         or _workspace_batch_from_model_text(response.text,
+                            allow_completion=run_existing,
                             allow_reads=_workspace_batch_reads_enabled(context),
                             allow_catalog=_catalog_workspace_reads(context)) is None):
                     # A known response can be corrected on the same authorized
@@ -3858,6 +4009,7 @@ class DirectRuntime:
                 delivery_report_binding = direct_delivery_report.binding(context, workspace_delivery, request, completion)
             batch = (
                 _workspace_batch_from_model_text(text,
+                    allow_completion=run_existing,
                     allow_reads=_workspace_batch_reads_enabled(context), allow_catalog=_catalog_workspace_reads(context))
                 if delivery_report_binding is None and self._capability_gateway is not None
                 and _is_workspace_project_delivery(context)
@@ -3886,6 +4038,8 @@ class DirectRuntime:
                         files=cast(Mapping[str, str], fallback_bundle["files"]),
                         complete=True, continuation="", summary="",
                     )
+            if batch is None and delivery_report_binding is None and test_first:
+                _raise_execution_error("test-first verification requires a workspace batch")
             if batch is not None:
                 delivery = self._deliver_workspace_batches(
                     context,
@@ -4445,6 +4599,15 @@ class DirectRuntime:
                         "included across the batches. The runtime writes each batch immediately and "
                         "will ask for the next batch while time and token budgets remain. "
                     )
+                    if _test_first_delivery(context):
+                        project_delivery_context += (
+                            "If asked to write tests first, stage executable tests and requested documentation; "
+                            "for a new project include the minimal test runner configuration. If asked to run "
+                            "existing tests first, return an empty complete workspace_batch to run them. Preserve "
+                            "the supplied original implementation and project controls. Mark the baseline "
+                            "batch complete so the runtime can execute project.verify. Only after receiving "
+                            "actual failure diagnostics, repair implementation and reverify with the same tests. "
+                        )
                     if _diagnostic_workspace_reads(context):
                         project_delivery_context += (
                             "To inspect workspace source before implementing or after verification fails, "

@@ -123,7 +123,20 @@ def evidence(context: TaskContext, delivery: Mapping[str, JsonValue]) -> dict[st
             if isinstance(check, Mapping):
                 checks.append({key: check[key] for key in ("phase", "status") if key in check})
     files = delivery.get("workspace_files")
+    baseline = delivery.get("test_first_baseline")
+    baseline_evidence: dict[str, JsonValue] = {}
+    if baseline is not None:
+        history = delivery.get("verification_history")
+        if not isinstance(history, Mapping) or type(history.get("attempt_count")) is not int or type(history.get("repair_observed")) is not bool:
+            raise ValueError("test-first verification history is unavailable")
+        attempts = history.get("attempts")
+        if (not isinstance(attempts, (list, tuple)) or not attempts or not isinstance(attempts[0], Mapping)
+                or baseline not in ("passed", "failed") or attempts[0].get("status") != baseline):
+            raise ValueError("test-first baseline evidence is unavailable")
+        baseline_evidence = {"test_first_baseline": baseline, "attempt_count": history["attempt_count"],
+                             "repair_observed": history["repair_observed"]}
     return {**public_product_evidence(delivery, verification),
+        **baseline_evidence,
         "run_id": str(context.run_id), "tenant_id": str(context.tenant_id),
         "filename": file["filename"], "archive": archive,
         "verification": {**{key: verification[key] for key in ("status", "source_sha256")
