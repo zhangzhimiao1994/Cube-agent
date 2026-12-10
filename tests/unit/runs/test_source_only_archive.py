@@ -90,6 +90,8 @@ async def test_delivery_zip_members(tmp_path: Path, source_only: bool, has_origi
             stored_run(tenant=tenant, run=run, project_id="purchase", session="main"),
         ),
     )
+    # This archive fixture uses synthetic source text and has no executor receipt.
+    capabilities._project_executor_configured = False
     model = FakeGateway(ModelResponse(
         text=json.dumps({"workspace_bundle": {"files": model_files}}), usage=TokenUsage(100, 80, 180),
     ))
@@ -162,6 +164,7 @@ async def test_named_archive_preserves_old_workspace_under_replace_policy(tmp_pa
     runtime, backend, _, _ = runner(tmp_path, ctx, Model(batch(outputs)))
     backend.availability = False
     backend.require_verified_bundle = False
+    backend._project_executor_configured = False
     backend.root.mkdir(parents=True)
     old = backend.root / "old_business.txt"
     old.write_bytes(b"retain")

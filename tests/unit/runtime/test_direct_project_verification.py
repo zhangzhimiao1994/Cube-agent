@@ -291,6 +291,9 @@ async def test_test_first_existing_suite_and_new_node_package(tmp_path: Path, ne
                   batch({"answer.cjs": "module.exports = 42;"}))
     ctx = context(request=request)
     runtime, backend, _, _ = runner(tmp_path, ctx, model)
+    # Backend runs the real Node tests below and supplies its own verification result.
+    # Do not also require a receipt from the production Linux executor.
+    backend._project_executor_configured = False
     if new_project:
         backend.root.mkdir(parents=True)
         (backend.root / "README.md").write_bytes(b"New package")
