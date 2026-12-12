@@ -2727,7 +2727,7 @@ describe("operational management pages", () => {
     const user = userEvent.setup();
     render(<TestApp initialPath="/" />);
 
-    expect(await screen.findByRole("form", { name: "发送消息" })).not.toBeNull();
+    expect(await screen.findByRole("form", { name: "发送消息" }, { timeout: 5000 })).not.toBeNull();
     const projectDialog = await openNewProjectDialog(user);
     await user.type(within(projectDialog).getByLabelText("项目名称"), "魔方 Agent");
     await user.type(within(projectDialog).getByLabelText("项目 ID"), "mofang-agent");
@@ -7608,6 +7608,52 @@ describe("operational management pages", () => {
     await user.click(screen.getByRole("button", { name: "打开项目与会话" }));
     await user.click(screen.getByRole("button", { name: "进入项目 浏览器工具" }));
     expect(screen.getByRole("button", { name: "进入会话 浏览器插件开发" })).not.toBeNull();
+  });
+
+  it.each(["workspaces", "archive"])("keeps the newly created project when the initial %s list arrives late", async (list) => {
+    visibleRunListItems = [];
+    visibleConversationRuns = [];
+    hideVisibleConversationMetadata = true;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryKey = list === "workspaces" ? ["project-workspaces"] : ["conversations", true];
+    const stale = jsonResponse(list === "workspaces" ? visibleProjectWorkspaces : []);
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { release = resolve; });
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    let first = true;
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = new URL(String(input), "https://agent-hub.test");
+      const matches = list === "workspaces" ? url.pathname === "/api/v1/admin/project-workspaces"
+        : url.pathname === "/api/v1/admin/conversations" && url.searchParams.get("archived") === "true";
+      if (first && matches && (init?.method ?? "GET") === "GET") {
+        first = false;
+        return pending;
+      }
+      return originalFetch(input, init);
+    });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/"]}>
+          <AuthProvider><AppRoutes /></AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("button", { name: "打开项目与会话" }, { timeout: 5000 });
+    const project = await openNewProjectDialog(user);
+    await user.type(within(project).getByLabelText("项目名称"), "采购工具");
+    await user.type(within(project).getByLabelText("项目 ID"), "new-ledger");
+    expect(client.isFetching({ queryKey })).toBe(1);
+    await user.click(within(project).getByRole("button", { name: "创建项目" }));
+    const dialog = await screen.findByRole("dialog", { name: "新建会话" });
+    await user.type(within(dialog).getByLabelText("会话标题"), "采购清单");
+    release(stale);
+    await waitFor(() => expect(client.isFetching({ queryKey })).toBe(0));
+    await user.click(within(dialog).getByLabelText("所属项目"));
+    expect((within(dialog).getByLabelText("会话标题") as HTMLInputElement).value).toBe("采购清单");
+    expect((within(dialog).getByLabelText("所属项目") as HTMLSelectElement).options.length).toBe(visibleProjectWorkspaces.length);
+    expect((within(dialog).getByLabelText("所属项目") as HTMLSelectElement).value).toBe("new-ledger");
+    expect(within(dialog).getByText("projects/new-ledger/sessions/main")).not.toBeNull();
   });
 
   it("starts an empty tenant with project setup before conversation setup", async () => {

@@ -7681,11 +7681,16 @@ function RunsPageForActor() {
         label: draft.label.trim(),
         workspace_path: draft.workspacePath.trim(),
       }),
-    onSuccess: (created: ProjectWorkspace) => {
+    onSuccess: async (created: ProjectWorkspace) => {
+      // An older list request can finish after creation and drop the selected project.
+      const list = { queryKey: ["project-workspaces"], exact: true };
+      const refreshList = queryClient.isFetching(list) > 0;
+      if (refreshList) await queryClient.cancelQueries(list);
       queryClient.setQueryData<ProjectWorkspace[]>(["project-workspaces"], (current) => [
         created,
         ...(current ?? []).filter((item) => item.project_id !== created.project_id),
       ]);
+      if (refreshList) void queryClient.invalidateQueries(list);
       setProjectId(created.project_id);
       setProjectLabel(created.label);
       setNewProjectOpen(false);
@@ -8403,6 +8408,7 @@ function RunsPageForActor() {
   }
 
   function startNewProject() {
+    initialProjectSetupPromptedRef.current = true;
     setNewProjectDraft({ projectId: "", label: "", workspacePath: "main" });
     createProjectWorkspace.reset();
     setNewProjectOpen(true);
