@@ -16,6 +16,10 @@ from agent_hub.runtime.crew.engineering_delivery import (
 )
 from agent_hub.runtime.crew.plan import DispatchPlan, DispatchStep, _identifier
 from agent_hub.runtime.direct_delivery_report import is_whole_body_json
+from agent_hub.runtime.generated_project_history import (
+    generated_delivery_matches,
+    generated_history_selected,
+)
 from agent_hub.runtime.original_project_progress import original_contract_binding_matches
 from agent_hub.runtime.python_project_history import python_history_selected
 
@@ -83,7 +87,7 @@ def _verified_successor_verification(
     key: str, row: Mapping[str, JsonValue], artifacts: Mapping[str, Artifact],
     verified: Mapping[str, JsonValue], bundle: Mapping[str, JsonValue],
 ) -> bool:
-    """Only a source-bound original Python/Node check may follow the final writer.
+    """Only a source-bound Python/Node check may follow the final writer.
 
     The caller still validates the complete native tool prefix. This exception
     neither replaces the writer's receipt/bundle nor authorizes another action.
@@ -98,10 +102,25 @@ def _verified_successor_verification(
         return False
     result = _trusted_result(key, row, owner.agent, artifacts)
     source = _successful_source(verified, context=context)
+    if result is None or source is None or _successful_source(result, context=context) != source:
+        return False
+    if generated_history_selected(context):
+        # New projects have a captured acceptance manifest, not an input baseline.
+        # Keep the writer's receipt linked to the ZIP. The tester executes separately.
+        if (any("original_check_contract" in item for item in (verified, result, bundle))
+                or not generated_delivery_matches(context, verified, bundle)
+                or result.get("generated_project_acceptance") != verified.get("generated_project_acceptance")):
+            return False
+        first, second = verified["verification"], result["verification"]
+        if not isinstance(first, Mapping) or not isinstance(second, Mapping):
+            return False
+        return all(first.get(k) == second.get(k) for k in (
+            "schema_version", "kind", "runtime", "recipe_sha256",
+            "environment_input_sha256", "environment_sha256",
+        ))
     contract = verified.get("original_check_contract")
-    if (result is None or source is None or not isinstance(contract, Mapping)
+    if (not isinstance(contract, Mapping)
             or not original_contract_binding_matches(context, verified, source)
-            or _successful_source(result, context=context) != source
             or not original_contract_binding_matches(context, result, source)
             or result.get("original_check_contract") != contract
             or bundle.get("verification_source_sha256") != source):

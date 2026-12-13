@@ -123,15 +123,19 @@ async def test_parallel_statusless_failures_do_not_exchange_diagnostics() -> Non
     assert protocol.transport_failure.kind.value == "remote_protocol_error"
 
 
-@pytest.mark.parametrize("error_type,kind", [
-    (httpx.ReadTimeout, "read_timeout"),
-    (httpx.RemoteProtocolError, "remote_protocol_error"),
+@pytest.mark.parametrize("error_type,kind,with_backup", [
+    (httpx.ReadTimeout, "read_timeout", False),
+    (httpx.RemoteProtocolError, "remote_protocol_error", False),
+    (httpx.RemoteProtocolError, "remote_protocol_error", True),
 ])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_real_sdk_boundary_retains_unknown_hold_and_does_not_retry(
-    error_type: type[Exception], kind: str, stream: bool,
+    error_type: type[Exception], kind: str, stream: bool, with_backup: bool,
 ) -> None:
+    from dataclasses import replace
+
     from agent_hub.models import physical_budget as budget
+    from agent_hub.models.admission_bounds import TrustedContextBound
     from tests.unit.models.test_physical_budget import configured, gateway, logical_request
 
     context, store, selected, _ = configured()
@@ -142,16 +146,21 @@ async def test_real_sdk_boundary_retains_unknown_hold_and_does_not_retry(
         wires += 1
         raise error_type("private provider or project body")
 
-    gw, capacity = gateway([selected], fail_wire)
+    if with_backup:
+        backup = replace(selected, id="fallback", logical_model="backup", quota_scope_id="scope-fallback")
+        context._trusted_contexts += (TrustedContextBound(backup.id, "backup", backup.provider_model, 10000),)
+        gw, capacity = gateway([selected, backup], fail_wire, fallbacks={"primary": "backup"})
+    else:
+        gw, capacity = gateway([selected], fail_wire)
     with budget._bind_run_budget(context), pytest.raises(ModelTransportError) as caught:
         if stream:
-            events = gw.stream_openai_compatible_events(logical_request(allow_fallback=False))
+            events = gw.stream_openai_compatible_events(logical_request(allow_fallback=with_backup))
             try:
                 await anext(events)
             finally:
                 await events.aclose()
         else:
-            await gw.complete_with_context(logical_request(allow_fallback=False))
+            await gw.complete_with_context(logical_request(allow_fallback=with_backup))
     assert wires == 1 and len(store.attempts) == 1
     attempt = next(iter(store.attempts.values()))
     assert attempt.state == "unknown" and attempt.physical_transport_id is not None

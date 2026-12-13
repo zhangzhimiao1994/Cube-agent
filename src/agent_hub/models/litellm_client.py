@@ -19,6 +19,7 @@ from openai import (
 )
 
 from agent_hub.models import provider_diagnostics
+from agent_hub.models._deepseek_buffer import DeepSeekBuffer
 from agent_hub.models.failure_receipt import _valid_usage
 from agent_hub.models.native_messages import NativeAssistantMessage, NativeToolCall
 from agent_hub.models.physical_admission import (
@@ -162,7 +163,7 @@ class ModelClientError(RuntimeError):
 
 
 class ModelNegotiationExhausted(ModelTransportError):
-    """A rejected-parameter negotiation failed; no further automatic transport fallback."""
+    """No safe compatibility attempt remains. Do not automatically fall back."""
 
 
 class ModelResponseError(ModelTransportError):
@@ -620,6 +621,7 @@ def _parse_response(
     *,
     native_tool_continuation: bool = False,
     required_tool: str | None = None,
+    buffer_error: RejectedOutputReason | None = None,
 ) -> ModelResponse:
     if type(native_tool_continuation) is not bool:
         raise ValueError("native capture flag must be a boolean")
@@ -666,8 +668,12 @@ def _parse_response(
             ),
         )
 
+    if buffer_error == "usage_invalid":
+        usage, usage_status = None, "invalid"
     if usage_status == "invalid":
         raise rejected("usage_invalid") from None
+    if buffer_error is not None:
+        raise rejected(buffer_error)
     choice: object = None
     content: object = None
     reason: RejectedOutputReason = "invalid_output"
@@ -865,6 +871,45 @@ async def _async_chunks(stream: object) -> AsyncIterator[object]:
         raise TypeError("stream response is not async iterable")
     async for chunk in cast(AsyncIterator[object], stream):
         yield chunk
+
+
+async def _buffer_deepseek(
+    stream: object, call: _PhysicalCall | None, deadline: float,
+) -> DeepSeekBuffer:
+    if not isinstance(stream, AsyncStream):
+        raise ModelResponseError("model response rejected")
+    buffer = DeepSeekBuffer()
+    # Keep SDK decoding and automatic close, bounding cleanup even on cancellation.
+    body = stream.response.stream
+    if isinstance(body, httpx.AsyncByteStream):
+        wrapper = _StreamResponseBody(body, lambda: deadline - asyncio.get_running_loop().time())
+        wrapper.automatic_cleanup = True
+        stream.response.stream = wrapper
+    async with stream:
+        async for chunk in buffer.chunks(stream):
+            if call is not None:
+                call.scope.check()
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError
+            buffer.add(chunk)
+            if buffer.error == "usage_invalid":
+                if call is not None:
+                    call.observe_usage(None, invalid=True)
+                break
+            if call is not None and chunk.usage is not None:
+                try:
+                    usage = _parse_usage(chunk.usage, call.deployment_id)
+                except (ModelResponseError, ValueError, OverflowError):
+                    call.observe_usage(None, invalid=True)
+                    buffer.error = "usage_invalid"
+                    break
+                call.observe_usage(usage)
+                if call.scope.stopped is not None:
+                    buffer.error = "usage_invalid"
+                    break
+    if call is not None and buffer.error != "usage_invalid":
+        call.scope.check()
+    return buffer
 
 
 class _StreamResponseBody(httpx.AsyncByteStream):
@@ -1185,6 +1230,20 @@ class LiteLLMClient:
             http_client=http_client,
         ))
 
+    def _buffered_chat(self, deployment: Deployment, request: ModelRequest) -> bool:
+        # Both traditional and budgeted discussions use the built-in SDK.
+        # Keep injected factories and assistant-tail negotiation on their original paths.
+        return (
+            not self._custom_client_factory and request.response_schema is None
+            and (deployment.request_model or deployment.provider_model) in {
+                "deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro",
+            }
+            and _is_official_deepseek_chat_base(deployment.api_base)
+            and bool(request.messages) and request.messages[-1].role != "assistant"
+            and all(m.native_assistant is None and m.tool_call_id is None
+                    and isinstance(m.content, str) for m in request.messages)
+        )
+
     def complete(
         self, deployment: Deployment, request: ModelRequest, api_key: str,
     ) -> Coroutine[Any, Any, ModelResponse]:
@@ -1194,7 +1253,7 @@ class LiteLLMClient:
             protocol="messages" if _is_messages_endpoint(deployment.api_base) else (
                 "responses" if request.response_schema is not None
                 and deployment.structured_output_api == "responses" else "chat_completions"
-            ), stream=False,
+            ), stream=self._buffered_chat(deployment, request),
         )
         return self._complete_captured(deployment, request, api_key, call)
 
@@ -1311,6 +1370,8 @@ class LiteLLMClient:
 
         sensitive_values = _sensitive_values(request, api_key)
         negotiation_deadline = asyncio.get_running_loop().time() + request.timeout_seconds
+        call = _current_physical_call()
+        buffered = call.stream if call is not None else self._buffered_chat(deployment, request)
         client: _OpenAIClient | None = None
         parsed: ModelResponse | None = None
         create_kwargs: dict[str, object] | None = None
@@ -1335,11 +1396,22 @@ class LiteLLMClient:
                 # Only the wire dialect changes. _complete still rejects missing
                 # or wrong required tools and retains the response usage evidence.
                 create_kwargs["tool_choice"] = "auto"
+            # A first native turn can capture a complete assistant message here.
+            # Public streaming still rejects native continuation.
+            if buffered:
+                create_kwargs.update(stream=True, stream_options={"include_usage": True})
             shape = _request_shape(create_kwargs, "chat_completions", 1, request)
-            response = await client.chat.completions.create(**create_kwargs)
+            buffer_error: RejectedOutputReason | None = None
+            if buffered:
+                async with asyncio.timeout_at(negotiation_deadline):
+                    stream = await client.chat.completions.create(**create_kwargs)
+                    buffer = await _buffer_deepseek(stream, call, negotiation_deadline)
+                    response, buffer_error = buffer.finish()
+            else:
+                response = await client.chat.completions.create(**create_kwargs)
             parsed = _parse_response(response, deployment.id, sensitive_values,
                                      native_tool_continuation=request.native_tool_continuation,
-                                     required_tool=request.required_tool)
+                                     required_tool=request.required_tool, buffer_error=buffer_error)
         except asyncio.CancelledError:
             await _close_ignoring_failures(client)
             return _CANCELLED
@@ -1347,7 +1419,17 @@ class LiteLLMClient:
             safe_failure = _safe_response_error(error)
         except Exception as error:  # noqa: BLE001 - redact every SDK/network failure
             prior = _capture_provider_diagnostic(error, shape)
-            if (
+            if buffered:
+                # Never negotiate or replay a buffered completion.
+                safe_failure = safe_model_client_error(deployment.id, error, sensitive_values, request_shape=shape)
+                if type(safe_failure) is ModelTransportError:
+                    terminal = ModelNegotiationExhausted(
+                        "model transport failed", status_code=safe_failure.status_code,
+                        diagnostic=get_provider_diagnostic(safe_failure),
+                    )
+                    preserve_transport_diagnostic(terminal, safe_failure)
+                    safe_failure = terminal
+            elif (
                 client is not None
                 and create_kwargs is not None
                 and (corrected_kwargs := _assistant_turn_correction(

@@ -65,6 +65,7 @@ from agent_hub.models.provider_diagnostics import ProviderDiagnostic, get_provid
 from agent_hub.models.registry import ModelRegistry, NoCapableDeployment
 from agent_hub.models.transport_diagnostics import (
     TransportFailureDiagnostic,
+    TransportFailureKind,
     _is_issued_transport_diagnostic,
     get_transport_diagnostic,
     preserve_transport_diagnostic,
@@ -547,6 +548,11 @@ def _retryable_model_failure(error: BaseException) -> bool:
     if isinstance(error, ModelResponseError | GatewayRejectedOutput):
         return False
     if isinstance(error, ModelTransportError):
+        diagnostic = get_transport_diagnostic(error)
+        if (error.status_code is None and diagnostic is not None
+                and diagnostic.kind is TransportFailureKind.REMOTE_PROTOCOL_ERROR):
+            # The provider may have processed the request before the wire closed.
+            return False
         return error.status_code is None or error.status_code in {
             408,
             409,
