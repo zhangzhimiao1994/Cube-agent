@@ -718,6 +718,7 @@ class RunService:
         operator_selection: dict[str, object] = {
             "requested_mode": requested_mode.value,
             "engineering_diagnostic_submission_version": 1,
+            "engineering_inventory_submission_version": 1,
             "engineering_diagnostic_reads_submission_version": 1,
             "engineering_catalog_reads_submission_version": 1,
             "python_dependency_preflight_submission_version": 1,
@@ -2292,6 +2293,11 @@ class RunService:
                             and routing_decision["generated_project_contract_version"] == 1):
                         routing_decision["engineering_writer_continuation_version"] = 1
                         routing_decision["engineering_checkpoint_ack_version"] = 1
+                        if (not allow_running_recovery
+                                and "engineering_action_version" not in (row.routing_decision or {})
+                                and type(routing_decision.get("engineering_inventory_submission_version")) is int
+                                and routing_decision["engineering_inventory_submission_version"] == 1):
+                            routing_decision["engineering_inventory_version"] = 1
                 row.routing_decision = routing_decision
         if claimed_record is not None:
             if claimed_record.status is RunStatus.FAILED:

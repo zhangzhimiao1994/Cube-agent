@@ -13,6 +13,8 @@ from agent_hub.models.gateway import (
     preserve_gateway_scope_diagnostic,
 )
 from agent_hub.models.litellm_client import ModelTransportError, safe_model_client_error
+from agent_hub.runtime.contracts import _validate_gateway_scope_diagnostic
+from agent_hub.runtime.failure_reason import gateway_scope_failure_payload
 from agent_hub.runtime.model_scope import ModelScopeTracker
 from tests.unit.models.test_failure_receipt import OutcomesTransport, make_gateway
 from tests.unit.models.test_gateway import CapacityStub, lease, request
@@ -49,6 +51,14 @@ async def test_statusless_transport_keeps_kind_but_never_completes_scope(
     detail = getattr(scope, "transport_failure", None)
     assert detail is not None, "statusless transport cause was discarded"
     assert detail.kind.value == kind
+    projected = gateway_scope_failure_payload(caught.value, include_noncapacity=True)
+    assert projected["gateway_scope_transport_kind"] == kind
+    assert "private" not in repr(projected)
+    _validate_gateway_scope_diagnostic(projected)
+    with pytest.raises(ValueError):
+        _validate_gateway_scope_diagnostic({**projected, "gateway_scope_transport_kind": private})
+    with pytest.raises(ValueError):
+        _validate_gateway_scope_diagnostic({**projected, "gateway_scope_reason": "rejected_output"})
     assert tracker.diagnostic_payload["first_incomplete_transport_kind"] == kind
     assert tracker.diagnostic_payload["first_incomplete_call"] == 2
     assert tracker.diagnostic_payload["recorded_call_count"] == 1
@@ -80,6 +90,9 @@ async def test_unknown_statusless_cause_does_not_guess_from_message_or_attribute
     tracker = ModelScopeTracker(run_id=uuid4(), tenant_id=uuid4(), logical_model="primary")
     tracker.failed(tracker.begin(), caught.value)
     assert "first_incomplete_transport_kind" not in tracker.diagnostic_payload
+    assert "gateway_scope_transport_kind" not in gateway_scope_failure_payload(
+        caught.value, include_noncapacity=True,
+    )
 
 
 async def test_earlier_capacity_failure_cannot_be_misattributed_to_later_network_error() -> None:

@@ -1968,7 +1968,7 @@ def _gateway_scope_payload(error: Exception) -> dict[str, JsonValue]:
         "gateway_scope_reason": diagnostic.reason.value,
         "gateway_scope_transport_entered_count": diagnostic.transport_entered_count,
         "gateway_scope_failure_attempt_count": diagnostic.failure_attempt_count,
-        **gateway_scope_failure_payload(error),
+        **gateway_scope_failure_payload(error, include_noncapacity=True),
     }
 
 
@@ -2501,6 +2501,40 @@ def _project_scale_rejected_zip_completion(
     return updated if updated.response.tool_calls else None
 
 
+def _dispatch_list_text(
+    schema: StructuredResponseSchema, text: str, max_bytes: int,
+) -> str | None:
+    """Wrap singleton strings without inventing data or changing the original verdict."""
+    properties = schema.schema.get("properties")
+    if schema.name != "DispatchRoleOutput" or not isinstance(properties, Mapping):
+        return None
+    lists = {
+        key for key, prop in properties.items()
+        if isinstance(prop, Mapping) and prop.get("type") == "array"
+        and isinstance(items := prop.get("items"), Mapping) and items.get("type") == "string"
+    }
+    if not {"status", "summary"} <= properties.keys() or not {
+        "evidence", "risks", "artifacts", "verification",
+    } <= lists:
+        return None
+    try:
+        # Use the bounded duplicate-key rejecting parser even before normalization.
+        raw = _parse_structured_output(
+            StructuredResponseSchema(name="RoleObject", schema={"type": "object"}),
+            text, prefix="role", max_bytes=max_bytes,
+        )
+        if raw.keys() != properties.keys() or raw["status"] not in ("done", "blocked", "needs_user"):
+            return None
+        updates = {k: [raw[k]] for k in lists if isinstance(raw[k], str) and str(raw[k]).strip()}
+        if not updates:
+            return None
+        result = json.dumps(_mutable_json({**raw, **updates}), ensure_ascii=False, separators=(",", ":"))
+        _parse_structured_output(schema, result, prefix="role", max_bytes=max_bytes)
+    except (RuntimeExecutionError, TypeError, ValueError, RecursionError):
+        return None
+    return result
+
+
 def _project_scale_rejected_structured_completion(
     step: DispatchStep,
     request: ModelRequest,
@@ -2508,23 +2542,33 @@ def _project_scale_rejected_structured_completion(
 ) -> GatewayCompletion | None:
     evidence = rejected.evidence
     if (
-        not _is_real_project_scale_handoff(step.task)
-        or request.response_schema is None
+        request.response_schema is None
         or evidence is None
         or not evidence.correction_eligible
         or not isinstance(evidence.final_text, str)
         or not evidence.final_text.strip()
     ):
         return None
-    payload = _project_scale_structured_payload_from_text(
-        request.response_schema,
-        evidence.final_text,
-    )
-    if payload is None:
-        return None
-    return _project_scale_recovery_completion(GatewayCompletion(
+    normalized = None
+    if (
+        evidence.reason == "schema_mismatch" and not step.final_synthesizer
+        and not step.tools and not request.tools and request.required_tool is None
+    ):
+        normalized = _dispatch_list_text(
+            request.response_schema, evidence.final_text, _model_output_byte_budget(request.max_output_tokens),
+        )
+    if normalized is None:
+        if not _is_real_project_scale_handoff(step.task):
+            return None
+        payload = _project_scale_structured_payload_from_text(request.response_schema, evidence.final_text)
+        if payload is None:
+            return None
+        text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    else:
+        text = normalized
+    completion = GatewayCompletion(
         response=ModelResponse(
-            text=json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            text=text,
             usage=evidence.usage,
         ),
         deployment_id=rejected.deployment_id,
@@ -2536,13 +2580,23 @@ def _project_scale_rejected_structured_completion(
         fallback_from_logical_model=rejected.fallback_from_logical_model,
         fallback_reason=rejected.fallback_reason,
         attempted_logical_models=rejected.attempted_logical_models,
-    ))
+    )
+    return completion if normalized is not None else _project_scale_recovery_completion(completion)
 
 
 def _project_scale_structured_payload_from_text(
     schema: StructuredResponseSchema,
     text: str,
 ) -> Mapping[str, JsonValue] | None:
+    # This legacy projection invents a "done" status for prose. Never use
+    # it to overwrite a rejected (even truncated or fenced) structured answer.
+    stripped = text.strip()
+    if (
+        stripped.startswith(("{", "[", "```", '"'))
+        or re.search(r'"status"\s*:', stripped)
+        or re.fullmatch(r"null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", stripped)
+    ):
+        return None
     raw_schema = schema.schema
     properties = raw_schema.get("properties")
     required = raw_schema.get("required")
@@ -7182,6 +7236,7 @@ class CrewDispatchRuntime:
                 _fail("delivery report evidence changed after checkpoint")
         rejected: GatewayRejectedOutput | None = None
         policy_failure: str | None = None
+        clean_direct_reply = False
         qualified_incomplete = False
         qualified_post_tool = False
         qualified_initial_chain = False
@@ -7298,6 +7353,13 @@ class CrewDispatchRuntime:
                         attempt=attempt, call_index=index, ledger_key=key,
                         ledger_request_sha256=request_sha,
                     )
+                # Capture the original gateway result before usage estimation or
+                # local conversion into a rejection discards transport metadata.
+                clean_direct_reply = (
+                    type(completion) is GatewayCompletion and completion.response.usage is not None
+                    and completion.scope_diagnostic is None and completion.response.text is None
+                    and bool(completion.response.tool_calls)
+                )
                 completion = _completion_with_estimated_usage(completion, request)
                 if purpose == "step":
                     completion = _map_completion_tool_names(completion, _tool_name_mapping(step.tools))
@@ -7575,7 +7637,22 @@ class CrewDispatchRuntime:
             if qualified_growth:
                 raise _PostToolSaturatedResponse(key)
         evidence = rejected.evidence
-        if policy_failure is not None:
+        # A completed, accounted first reply from a tool-free contributor can
+        # be replaced by a handoff. Never execute its calls or reopen a bare
+        # rejection on restore. The persisted correction owns the only slot.
+        previous_repair = ledger.structured_repairs.get(step.id)
+        handoff_only = (
+            repair is None and purpose == "step" and actor == step.agent
+            and attempt == index == 0 and not step.final_synthesizer
+            and not step.tools and not request.tools and request.required_tool is None
+            and tool_ledger is not None
+            and not any(row["step_id"] == step.id for row in tool_ledger.states.values())
+            and rejected.fallback_from_logical_model is None and rejected.fallback_reason is None
+            and rejected.attempted_logical_models in ((), (request.logical_model,))
+        )
+        if policy_failure is not None and not (
+            handoff_only and policy_failure == "step requested a forbidden capability"
+        ):
             raise _ModelContractFailed(policy_failure)
         if (
             existing is not None and run_state.initial_incomplete_chain_growth
@@ -7605,7 +7682,6 @@ class CrewDispatchRuntime:
                                  and ledger.states[key].get("required_tool_initial_incomplete") == 1),
         ):
             raise _KnownIncompleteResponse(rejected.logical_model)
-        previous_repair = ledger.structured_repairs.get(step.id)
         required_tool_repair = (
             run_state.required_tool_correction_version in {1, 2} and step.engineering_action_version == 1
             and request.required_tool is not None and len(request.tools) == 1
@@ -7619,7 +7695,7 @@ class CrewDispatchRuntime:
         required_tool_repair = required_tool_repair and required_history is not None
         invalid_tool_repair = False
         if (
-            repair is None and purpose == "step" and actor == step.agent and request.tools
+            repair is None and purpose == "step" and actor == step.agent and (request.tools or handoff_only)
             and (request.required_tool is None or required_tool_repair)
             and _invalid_tool_correction_evidence(rejected)
             and rejected.logical_model == request.logical_model
@@ -7627,12 +7703,14 @@ class CrewDispatchRuntime:
         ):
             # A restored source alone is not authority to retry an old failed run. Only an
             # already persisted, strictly validated correction link may resume its own slot.
-            if existing is not None:
+            if existing is not None and (not handoff_only or existing["status"] == "rejected"):
                 invalid_tool_repair = (
                     previous_repair is not None
                     and previous_repair.get("version") == (4 if required_tool_repair else 3)
                     and previous_repair.get("source_key") == key
                 )
+            elif policy_failure is not None:
+                invalid_tool_repair = clean_direct_reply
             else:
                 scope = get_gateway_scope_diagnostic(rejected)
                 invalid_tool_repair = (
@@ -7641,6 +7719,8 @@ class CrewDispatchRuntime:
                     and scope.transport_entered_count == 1 and scope.failure_attempt_count == 0
                     and get_gateway_failure_receipt(rejected) is None
                 )
+        if policy_failure is not None and not invalid_tool_repair:
+            raise _ModelContractFailed(policy_failure)
         required_tool_repair = required_tool_repair and invalid_tool_repair
         if (
             repair is not None or evidence is None
@@ -12598,7 +12678,13 @@ class CrewDispatchRuntime:
                     value["mode"] != ("required_tool_correction" if required_tool else "invalid_tool_correction")
                     or value["purpose"] != "step"
                     or not _invalid_tool_correction_evidence(rejected)
-                    or source["failure_reason"] != "structured output rejected"
+                    or (source["failure_reason"] != "structured output rejected" and not (
+                        source["failure_reason"] == "step requested a forbidden capability"
+                        and not required_tool and not steps[step_id].tools
+                        and not steps[step_id].final_synthesizer
+                        and source["actor"] == steps[step_id].agent
+                        and source["attempt"] == source["call_index"] == 0
+                    ))
                     or value["source_request_sha256"] != source["request_sha256"]
                     or value["source_receipt_sha256"] != self._post_tool_digest(source_private)
                 ):

@@ -131,6 +131,12 @@ class ProjectJourney(Journey):
         elif request.logical_model == 'selector':
             response = ModelResponse(text='implementer', usage=TokenUsage(1, 1, 2))
         else:
+            if self.stage == 1 and request.required_tool == "workspace_write_text":
+                # The new scheduler read must already have happened through the
+                # real tool boundary, independently of the next model request.
+                assert self.context.routing_decision.get("engineering_inventory_submission_version") == 1
+                assert [call.tool_name for call in self.calls] == ["project.inspect", "workspace.list"]
+                self.stage += 1
             stage, self.stage = self.stage, self.stage + 1
             if stage == 4:
                 messages = '\n'.join(str(m.content) for m in request.messages)
@@ -464,12 +470,19 @@ def _assert_boundary_queued(result: SubmittedRun, repo: ContinuationRepository) 
 
 
 @pytest.mark.asyncio
-async def test_real_runtime_service_repository_continue_without_replaying_old_effects() -> None:
+@pytest.mark.parametrize("inventory", [False, True])
+async def test_real_runtime_service_repository_continue_without_replaying_old_effects(inventory: bool) -> None:
     journey = ProjectJourney()
+    if inventory:
+        journey.context = journey.context.model_copy(update={"routing_decision": {
+            **present(journey.context.routing_decision), "engineering_inventory_submission_version": 1,
+        }})
     repo = ContinuationRepository(journey)
     runtime = BoundaryFailure(journey)
     service = RunService(repo, runtime_registry=RuntimeRegistry((runtime,)), router=None, task_queue=UnexpectedTaskQueue())
     first = await service.execute(repo.run_id)
+    assert (present(mapping(repo.row.routing_decision)).get("engineering_inventory_version") == 1) is inventory
+    assert sum(req.required_tool == "workspace_list" for req in journey.requests) == int(not inventory)
     assert present(mapping(repo.row.routing_decision)).get('engineering_auto_repair_version') == 1
     assert first.status is RunStatus.QUEUED, (first.status, first.repair_proposal,
         [(e.kind, e.reason) for e in repo.event_log[-5:]],

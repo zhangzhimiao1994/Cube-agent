@@ -261,14 +261,15 @@ async def test_noncapacity_scope_preserves_default_and_validates_explicit_diagno
 
 
 class FailureEventRuntime(MultiArtifactRuntime):
-    def __init__(self, payload: dict[str, Any], *, tamper: bool = False) -> None:
+    def __init__(self, payload: dict[str, Any], *, tamper: bool = False, reason: str = REASON) -> None:
         super().__init__(TaskMode.DISPATCH, ())
+        self.reason = reason
         self.payload = payload
         self.tamper = tamper
 
     async def run(self, context: TaskContext) -> AsyncIterator[RunEvent]:
         event = RunEvent(kind=EventKind.RUNTIME_FAILED, sequence=1, run_id=context.run_id,
-                         reason=REASON, payload=self.payload)
+                         reason=self.reason, payload=self.payload)
         if self.tamper:
             event = event.model_copy(update={"payload": {**self.payload, "capacity_operation": PRIVATE}})
         yield event
@@ -300,6 +301,22 @@ async def test_hybrid_parent_retains_only_validated_native_capacity_fields(sourc
     assert "actor" not in failed.payload and "step_id" not in failed.payload
     assert redis.failed_calls == 1 and not transport.calls
     assert PRIVATE not in json.dumps(_public_event_payload(failed.to_payload()))
+
+
+async def test_hybrid_preserves_transport_category_without_capacity_error() -> None:
+    reason = "model gateway failed: model transport failed"
+    scope = {
+        "gateway_scope_phase": "transport", "gateway_scope_reason": "missing_status",
+        "gateway_scope_transport_entered_count": 1, "gateway_scope_failure_attempt_count": 1,
+        "gateway_scope_transport_kind": "read_timeout",
+    }
+    runtime = HybridRuntime(
+        FailureEventRuntime({**runtime_failure_diagnostic_from_reason(reason), **scope}, reason=reason),
+        MultiArtifactRuntime(TaskMode.DISCUSS, ()), MultiArtifactRuntime(TaskMode.DIRECT, ()),
+    )
+    events = [event async for event in runtime.run(context(TaskMode.HYBRID))]
+    assert events[-1].kind is EventKind.RUNTIME_FAILED
+    assert scope.items() <= events[-1].payload.items()
 
 
 async def test_hybrid_rejects_diagnostic_that_bypasses_child_event_validation() -> None:

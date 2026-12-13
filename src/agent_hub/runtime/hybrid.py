@@ -61,9 +61,10 @@ from agent_hub.runtime.token_budget import (
 )
 
 _RUNTIME_TYPE = "hybrid"
-_CAPACITY_FAILURE_KEYS = frozenset({
+_GATEWAY_FAILURE_KEYS = frozenset({
     "gateway_scope_phase", "gateway_scope_reason",
     "gateway_scope_transport_entered_count", "gateway_scope_failure_attempt_count",
+    "gateway_scope_transport_kind",
     "capacity_operation", "capacity_backend_reason", "capacity_exception_category",
     "capacity_timeout_origin", "capacity_commit_state",
 })
@@ -83,8 +84,8 @@ class _ChildRuntimeFailure(RuntimeExecutionError):
         super().__init__(message)
         validated = RunEvent.from_payload(event.to_payload())
         self.failure_payload = {
-            key: value for key, value in validated.payload.items() if key in _CAPACITY_FAILURE_KEYS
-        } if "capacity_operation" in validated.payload else {}
+            key: value for key, value in validated.payload.items() if key in _GATEWAY_FAILURE_KEYS
+        } if "capacity_operation" in validated.payload or "gateway_scope_transport_kind" in validated.payload else {}
         for key in ("error_code", "error_stage", "error_category", "status_code", "retryable"):
             value = validated.payload.get(key)
             if value is not None and (not isinstance(value, str) or is_safe_failure_reason(value)):

@@ -34,6 +34,7 @@ from agent_hub.models.capacity import (
 )
 from agent_hub.models.failure_receipt import MAX_GATEWAY_FAILURE_ATTEMPTS
 from agent_hub.models.gateway import ScopeIncompletePhase, ScopeIncompleteReason
+from agent_hub.models.transport_diagnostics import TransportFailureKind
 from agent_hub.models.types import ModelCapability
 from agent_hub.runtime.instruction_context import InstructionContext
 
@@ -152,10 +153,11 @@ _OPTIONAL_FAILURE_DIAGNOSTIC_KEYS = frozenset(
     }
 ) | _RESOLUTION_TIMEOUT_DIAGNOSTIC_KEYS | frozenset(_CAPACITY_DIAGNOSTIC_ENUMS) | _MODEL_PREFLIGHT_DIAGNOSTIC_KEYS | _PROVIDER_FAILURE_DIAGNOSTIC_KEYS | _DISCUSSION_FAILURE_DIAGNOSTIC_KEYS
 _FAILURE_DIAGNOSTIC_KEYS = _REQUIRED_FAILURE_DIAGNOSTIC_KEYS | _OPTIONAL_FAILURE_DIAGNOSTIC_KEYS
-_GATEWAY_SCOPE_DIAGNOSTIC_KEYS = frozenset({
+_GATEWAY_SCOPE_REQUIRED_KEYS = frozenset({
     "gateway_scope_phase", "gateway_scope_reason",
     "gateway_scope_transport_entered_count", "gateway_scope_failure_attempt_count",
 })
+_GATEWAY_SCOPE_DIAGNOSTIC_KEYS = _GATEWAY_SCOPE_REQUIRED_KEYS | {"gateway_scope_transport_kind"}
 
 
 def _mutable_json(value: JsonValue) -> object:
@@ -414,7 +416,7 @@ def _validate_gateway_scope_diagnostic(payload: Mapping[str, JsonValue]) -> None
     if capacity_fields:
         allowed = _CAPACITY_DIAGNOSTIC_ENUMS
         # Scope records the first gap; a later fallback can supply backend details.
-        if capacity_fields != set(allowed) or fields != _GATEWAY_SCOPE_DIAGNOSTIC_KEYS:
+        if capacity_fields != set(allowed) or not fields:
             raise ValueError('capacity diagnostic fields are invalid')
         for name, enum in allowed.items():
             value = payload[name]
@@ -422,7 +424,7 @@ def _validate_gateway_scope_diagnostic(payload: Mapping[str, JsonValue]) -> None
                 raise ValueError('capacity diagnostic value is invalid')
     if not fields:
         return
-    if fields != _GATEWAY_SCOPE_DIAGNOSTIC_KEYS:
+    if not _GATEWAY_SCOPE_REQUIRED_KEYS <= fields <= _GATEWAY_SCOPE_DIAGNOSTIC_KEYS:
         raise ValueError("gateway scope diagnostic fields are invalid")
     phase = payload["gateway_scope_phase"]
     reason = payload["gateway_scope_reason"]
@@ -435,6 +437,13 @@ def _validate_gateway_scope_diagnostic(payload: Mapping[str, JsonValue]) -> None
         or not 0 <= attempts <= entered <= MAX_GATEWAY_FAILURE_ATTEMPTS
     ):
         raise ValueError("gateway scope diagnostic values are invalid")
+    if "gateway_scope_transport_kind" in fields:
+        kind = payload["gateway_scope_transport_kind"]
+        if (
+            phase != ScopeIncompletePhase.TRANSPORT.value or reason != ScopeIncompleteReason.MISSING_STATUS.value
+            or not attempts or type(kind) is not str or kind not in {item.value for item in TransportFailureKind}
+        ):
+            raise ValueError("gateway scope transport diagnostic is invalid")
 
 
 def _preflight_payload(

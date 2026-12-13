@@ -497,6 +497,40 @@ def _waiting_tool_receipt(entry: Mapping[str, JsonValue], *, run_id: UUID, posit
     )
 
 
+def _inventory_approval_call(
+    durability: _DiscussionDurability, context: TaskContext, owner: str | None,
+    allowed_tools: Mapping[str, Sequence[str]],
+) -> tuple[str, tuple[Mapping[str, JsonValue], ...], int]:
+    """Re-derive the single scheduler read from the durable inspected prefix."""
+    batch = durability.approval_batch
+    start = durability.engineering_tool_prefix
+    rows = durability.tool_entries
+    if (
+        not batch or set(batch) != {"origin", "start_position", "next_index"}
+        or batch["origin"] != "inventory_v1" or not owner
+        or type(batch["start_position"]) is not int or batch["start_position"] != start
+        or type(batch["next_index"]) is not int or batch["next_index"] not in (0, 1)
+        or type(context.routing_decision.get("engineering_inventory_version")) is not int
+        or context.routing_decision.get("engineering_inventory_version") != 1
+        or not start or len(rows) != start + 1 or durability.model_entries or durability.repair_phase
+        or rows[start - 1].get("actor") != owner or rows[start - 1].get("name") != "project.inspect"
+        or rows[start - 1].get("status") != "succeeded"
+        or draft_action(context, rows[:start], durability.artifacts, allowed_tools) != "workspace.list"
+    ):
+        raise RuntimeExecutionError("durable inventory approval is invalid")
+    row = rows[start]
+    cursor = batch["next_index"]
+    if (
+        row.get("actor") != owner or row.get("name") != "workspace.list"
+        or row.get("arguments_hash") != hashlib.sha256(b"{}").hexdigest()
+        or type(row.get("position")) is not int or row["position"] != start
+        or (not cursor and not _waiting_tool_receipt(row, run_id=context.run_id, position=start))
+        or (cursor and row.get("status") != "succeeded")
+    ):
+        raise ToolOutcomeUncertain("capability outcome is uncertain")
+    return owner, ({"id": f"harness_inventory_{start}", "name": "workspace.list", "arguments": {}},), cursor
+
+
 def _pending_approval_call(
     durability: _DiscussionDurability, participant_models: Mapping[str, str],
 ) -> tuple[str, tuple[Mapping[str, JsonValue], ...], int] | None:
@@ -1016,6 +1050,10 @@ class _DiscussionDurability:
             raise RuntimeExecutionError('durable capability approval boundary is invalid')
         entry.update(status='waiting_approval', approval_id=approval_id)
         try:
+            if (self.approval_batch is None and not self.model_entries and entry["name"] == "workspace.list"
+                    and call_id == f"harness_inventory_{self._tool_cursor}" and self._tool_cursor > 0
+                    and self.engineering_tool_prefix == self._tool_cursor):
+                self.approval_batch = {"origin": "inventory_v1", "start_position": self._tool_cursor, "next_index": 0}
             if self.approval_batch is None and self.model_entries:
                 model = self.model_entries[-1]
                 artifact = self._artifacts.get(cast(str, model.get('artifact_id')))
@@ -2555,6 +2593,7 @@ class GatewayChatCompletionClient(ChatCompletionClient):
         model_admission: Callable[[], None] | None = None,
         review_admission: Callable[[ModelRequest], None] | None = None,
         acceptance_first: bool = False,
+        harness_inventory: bool = False,
         bounded_no_tool: bool = False,
         report_binding: Callable[[], Mapping[str, JsonValue]] | None = None,
         report_evidence: Callable[[], str] | None = None,
@@ -2579,6 +2618,7 @@ class GatewayChatCompletionClient(ChatCompletionClient):
         self._model_admission = model_admission
         self._review_admission = review_admission
         self._acceptance_first = acceptance_first
+        self._harness_inventory = harness_inventory
         self._bounded_no_tool = bounded_no_tool
         self._report_binding = report_binding
         self._report_evidence = report_evidence
@@ -2708,6 +2748,32 @@ class GatewayChatCompletionClient(ChatCompletionClient):
         action = self._engineering_action(False) if self._engineering_action is not None else None
         if action is not None:
             request, tool_names = self._required_request(request, tool_names, action)
+            durable = self._durability
+            if (
+                action == "workspace.list" and self._harness_inventory and self._acceptance_first
+                and durable is not None and not durable.model_entries and durable._model_cursor == 0
+                and durable.preparation_rejection is None and durable.approval_batch is None
+                and durable._tool_cursor == durable.engineering_tool_prefix > 0
+                and durable.tool_entries[durable._tool_cursor - 1].get("name") == "project.inspect"
+                and durable.tool_entries[durable._tool_cursor - 1].get("status") == "succeeded"
+                and durable.tool_entries[durable._tool_cursor - 1].get("actor") == self._actor
+                # AutoGen can project an empty builtin schema as a dynamic
+                # object with required=(). Never supply optional arguments.
+                and request.tools[0].parameters.get("type") == "object"
+                and request.tools[0].parameters.get("properties") == {}
+                and request.tools[0].parameters.get("required", ()) == ()
+            ):
+                # A scheduler-owned, zero-argument read. AutoGen still invokes
+                # GatewayCapabilityTool with the original actor, policy and
+                # durable tool cursor. No model response or result is recorded.
+                if self._model_admission is not None:
+                    self._model_admission()
+                return CreateResult(
+                    finish_reason="function_calls", cached=False,
+                    content=[FunctionCall(id=f"harness_inventory_{durable._tool_cursor}",
+                                          name=action, arguments="{}")],
+                    usage=RequestUsage(prompt_tokens=0, completion_tokens=0),
+                )
             if saved_turn_request is not None:
                 candidate, positions = saved_turn_request
                 candidate, _ = self._required_request(candidate, tool_names, action)
@@ -3993,6 +4059,10 @@ class AutoGenDiscussionRuntime:
                     model_admission=admit_model if soft_admission else None,
                     review_admission=review_admission,
                     acceptance_first=continuation and participant.id == owner,
+                    harness_inventory=(
+                        checkpoint_ack and type(context.routing_decision.get("engineering_inventory_version")) is int
+                        and context.routing_decision.get("engineering_inventory_version") == 1
+                    ),
                     tool_correction_enabled=corrections and participant.id == owner,
                     admitted_tool_correction=soft_admission and participant.id == owner,
                     engineering_context_compaction=soft_admission or self._handoff_context_version == 1,
@@ -4365,7 +4435,12 @@ class AutoGenDiscussionRuntime:
                         (durability._model_cursor, durability._tool_cursor,
                          durability.engineering_tool_prefix) = previous
                         raise
-                pending = _pending_approval_call(durability, participant_models) if restored is not None else None
+                pending: tuple[str, tuple[Mapping[str, JsonValue], ...], int] | None
+                if (restored is not None and durability.approval_batch is not None
+                        and durability.approval_batch.get("origin") == "inventory_v1"):
+                    pending = _inventory_approval_call(durability, context, owner, allowed_tools)
+                else:
+                    pending = _pending_approval_call(durability, participant_models) if restored is not None else None
                 if (restored is not None and turn_scope and pending is None and turn_base is None
                         and message_artifacts and durability.model_entries):
                     raise RuntimeExecutionError("discussion turn base is unavailable")

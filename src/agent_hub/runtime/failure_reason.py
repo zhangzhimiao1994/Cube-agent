@@ -512,6 +512,8 @@ def gateway_scope_failure_payload(
         'gateway_scope_phase': scope.phase.value, 'gateway_scope_reason': scope.reason.value,
         'gateway_scope_transport_entered_count': scope.transport_entered_count,
         'gateway_scope_failure_attempt_count': scope.failure_attempt_count,
+        **({'gateway_scope_transport_kind': scope.transport_failure.kind.value}
+           if scope.transport_failure is not None else {}),
         **{'capacity_' + key: value for key, value in (details or {}).items()},
     }
 

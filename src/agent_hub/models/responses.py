@@ -461,13 +461,17 @@ def _parse_output(
             argument_limit = (
                 _tool_argument_byte_limit(request, name) if type(name) is str else 0
             )
+            unsolicited = (
+                not permitted_names and request.required_tool is None
+                and _get(item, "status") == "completed"
+            )
             if (
                 type(call_id) is not str
                 or not call_id
                 or len(call_id) > 256
                 or call_id in call_ids
                 or type(name) is not str
-                or name not in permitted_names
+                or (name not in permitted_names and not unsolicited)
                 or type(arguments) is not str
                 or len(arguments.encode()) > argument_limit
                 or _get(item, "status") not in {None, "completed"}
@@ -500,6 +504,10 @@ def _parse_output(
             "Responses output mixes final text and function calls",
             reject_site=_RejectSite.MIXED_FINAL_TOOL,
         )
+    # Only a fully validated batch can prove completion. Unsolicited calls
+    # remain private rejections and never reach the tool dispatcher.
+    if calls and not permitted_names:
+        raise rejected("invalid_tool", status="completed", reject_site=_RejectSite.INVALID_TOOL)
     if not calls:
         if text is None:
             raise ResponsesContractError(
