@@ -98,6 +98,26 @@ async def test_confirmed_failure_closes_once_before_controlled_same_run_repair_w
 
 
 @execution_boundary
+async def test_deadline_clamps_do_not_credit_time_between_clock_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from agent_hub.runs import execution_clock as clock_module
+
+    # Each extra read models a scheduler pause. Neither cap may move forward.
+    ticks = iter(400. + step / 8 for step in range(12))
+    monkeypatch.setattr(clock_module, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    now = datetime.now(UTC)
+    token = uuid4()
+    policy = ClockPolicy(100., 1000., 10., 5., "a"*64)
+    state = ClockSnapshot(policy, now+timedelta(seconds=1000), 9., now, "worker", token, 0, 1)
+    activate(state, now, run_id=uuid4(), worker_token=token)
+    assert clock_module.clamp_soft_deadline(500., progress_units=1) == 406.
+    assert clock_module.clamp_deadline(500.) == 491.
+    assert clock_module.clamp_soft_deadline(402., progress_units=1) == 402.
+    assert clock_module.clamp_deadline(402.) == 402.
+
+
+@execution_boundary
 async def test_actual_adaptive_renew_never_exceeds_sealed_soft_remaining(monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 

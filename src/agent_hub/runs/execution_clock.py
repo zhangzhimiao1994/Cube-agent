@@ -185,10 +185,15 @@ class LiveClock:
     observed_at: datetime
     monotonic_at: float
 
+    def sample(self, *, progress_units: int | None = None) -> tuple[float, Remaining]:
+        """Pair the remaining budget with the exact monotonic instant it describes."""
+        now = time.monotonic()
+        elapsed = max(0., now-self.monotonic_at)
+        return now, self.snapshot.remaining(self.observed_at+timedelta(seconds=elapsed),
+                                            progress_units=progress_units)
+
     def remaining(self, *, progress_units: int | None = None) -> Remaining:
-        elapsed = max(0., time.monotonic()-self.monotonic_at)
-        return self.snapshot.remaining(self.observed_at+timedelta(seconds=elapsed),
-                                       progress_units=progress_units)
+        return self.sample(progress_units=progress_units)[1]
 
 
 _EXECUTION: ContextVar[LiveClock | None] = ContextVar("private_live_execution_clock", default=None)
@@ -240,10 +245,16 @@ def live_remaining(*, progress_units: int | None = None) -> Remaining | None:
 
 
 def clamp_deadline(deadline: float) -> float:
-    remaining = live_remaining()
-    return deadline if remaining is None else min(deadline, time.monotonic()+remaining.absolute_seconds)
+    clock = live_clock()
+    if clock is None:
+        return deadline
+    now, remaining = clock.sample()
+    return min(deadline, now + remaining.absolute_seconds)
 
 
 def clamp_soft_deadline(deadline: float, *, progress_units: int) -> float:
-    remaining = live_remaining(progress_units=progress_units)
-    return deadline if remaining is None else min(deadline, time.monotonic()+remaining.soft_seconds)
+    clock = live_clock()
+    if clock is None:
+        return deadline
+    now, remaining = clock.sample(progress_units=progress_units)
+    return min(deadline, now + remaining.soft_seconds)
