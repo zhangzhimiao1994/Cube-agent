@@ -1986,6 +1986,40 @@ def _draft_observation_repeated(
     return False
 
 
+def _compacted_check_feedback(
+    context: TaskContext, durability: _DiscussionDurability, actor: str,
+    allowed: Mapping[str, Sequence[str]],
+) -> str | None:
+    """A fresh team after approval has no chat message for the approved tool's result."""
+    end = durability.engineering_tool_prefix
+    if not end or end != durability._tool_cursor:
+        return None
+    rows = durability.tool_entries[:end]
+    last = rows[-1]
+    if last.get("status") != "failed" or last.get("actor") != actor:
+        return None
+    if last.get("name") == "workspace.write_text":
+        rejection = rejected_edit_for_prefix(context, last, rows[:-1], durability._artifacts)
+        if rejection is None:
+            return None
+        last = next(row for row in reversed(rows[:-1])
+                    if row.get("artifact_id") == rejection["protected_write_rejection"])
+    if last.get("name") != "project.verify":
+        return None
+    progress = engineering_progress(context, tool_entries=rows, artifacts=durability.artifacts,
+                                    allowed_tools=allowed)
+    if progress.uncertain or not progress.verification_failed_current:
+        return None
+    failure = durability._artifacts[cast(str, last["artifact_id"])]
+    result = failure.content.get("result")
+    if (not isinstance(result, Mapping) or "execution_diagnostic" not in result
+            or _execution_failure_result(result, tool_name="project.verify") != result):
+        return None
+    return project_repair_failure_text(failure,
+        expected_artifact_id=cast(str, last["artifact_id"]),
+        expected_artifact_sha256=cast(str, last["artifact_sha256"]), validated_feedback=result)
+
+
 def _recoverable_tool_failure(
     event: RunEvent, *, context: TaskContext, artifacts: Sequence[Artifact],
 ) -> bool:
@@ -4063,6 +4097,11 @@ class AutoGenDiscussionRuntime:
                     if actor is None or actor not in review_prompts or request.tools:
                         raise RuntimeExecutionError("hybrid delivery review request is invalid")
                     return replace(request, messages=(review_prompts[actor], ModelMessage("user", review_task)))
+                if (actions and actor is not None and actor == owner and durability is not None
+                        and durability.repair_phase is None):
+                    feedback = _compacted_check_feedback(context, durability, actor, allowed_tools)
+                    if feedback is not None:
+                        request = replace(request, messages=(*request.messages, ModelMessage("user", feedback)))
                 return self._fit_handoff_request(request, context, handoff_transcript,
                     tool_names=tool_names, durability=durability, owned_task_positions=positions,
                     actor=actor, owned_task=handoff_task)
@@ -4511,9 +4550,11 @@ class AutoGenDiscussionRuntime:
                     )
                     if diagnosis is not None:
                         failed, feedback = diagnosis
+                        binding = next(row for row in durability.tool_entries[:cast(int, phase['source_tool_count'])]
+                                       if row.get('artifact_id') == str(failed.id))
                         task += '\n\n' + project_repair_failure_text(failed,
-                            expected_artifact_id=cast(str, phase['failure_artifact_id']),
-                            expected_artifact_sha256=cast(str, phase['failure_artifact_sha256']),
+                            expected_artifact_id=cast(str, binding['artifact_id']),
+                            expected_artifact_sha256=cast(str, binding['artifact_sha256']),
                             validated_feedback=feedback)
                 handoff_task = task
                 if turn_base is not None:

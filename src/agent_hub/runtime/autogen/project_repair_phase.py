@@ -16,6 +16,7 @@ from agent_hub.runtime.autogen.engineering_delivery import (
     engineering_work_progress,
     managed_node_verification_state,
     managed_node_verify_deferred,
+    rejected_edit_for_prefix,
 )
 from agent_hub.runtime.autogen.model_tool_correction import (
     TOOL_CORRECTION_POLICY,
@@ -469,6 +470,19 @@ def source_failure_feedback(
     result = failure.content.get('result')
     _need(isinstance(result, Mapping))
     assert isinstance(result, Mapping)
+    if 'protected_write_rejection' in result:
+        _need(failure.content_sha256 == failure_row.get('artifact_sha256')
+              and failure.content_sha256 == failure.recompute_content_sha256()
+              and failure.producer == failure_row.get('actor')
+              and failure.content.get('tool_name') == failure_row.get('name')
+              and failure.content.get('arguments_sha256') == failure_row.get('arguments_hash')
+              and rejected_edit_for_prefix(context, failure_row, tools[:position], by_id) == result
+              and not engineering_progress(context, tool_entries=tools[:position + 1], artifacts=artifacts,
+                                           allowed_tools=allowed_tools).uncertain)
+        # The checkpoint remains bound to the rejected edit. Only the earlier
+        # verified process observation may supply stdout/stderr to the model.
+        diagnosed = by_id[cast(str, result['protected_write_rejection'])]
+        return diagnosed, cast(Mapping[str, JsonValue], diagnosed.content['result'])
     if (execution_failure_result(result, tool_name=failure_row.get('name')) == result
             or generated_draft_artifact_feedback(failure, context=context, actor=failure.producer) == result):
         return failure, result

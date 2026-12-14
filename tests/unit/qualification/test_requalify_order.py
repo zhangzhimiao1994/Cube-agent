@@ -491,12 +491,16 @@ async def test_expired_after_known_quiet_stays_negative_on_wall_clock_rollback(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('changed', [False, True])
+@pytest.mark.parametrize(('changed', 'aborted'), [(False, False), (True, False), (False, True), (True, True)])
 async def test_online_tick_with_model_reader_checks_control_without_identity_upgrade(
-    api: ModuleType, monkeypatch: pytest.MonkeyPatch, changed: bool,
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch, changed: bool, aborted: bool,
 ) -> None:
     world = World(api, monkeypatch)
-    world.control.update(state='ACTIVE', epoch=7 if changed else 6)
+    world.control.update(state='ACTIVE', epoch=7 if changed and not aborted else 6)
+    if aborted:
+        claim = SimpleNamespace(expected_manifest=b'stale' if changed else world.io.current())
+        monkeypatch.setattr(world.io, 'issuance', lambda: b'present')
+        monkeypatch.setattr(api.IssuanceLedger, '_head', lambda self: ({'phase': 'ABORTED'}, claim))
     backend = api.RootIdentityBackend
     locks: list[str] = []
 
@@ -518,12 +522,13 @@ async def test_online_tick_with_model_reader_checks_control_without_identity_upg
     monkeypatch.setattr(api, 'RootPublicationIO', issuer)
     tick = api.requalify(database='fixture', application_role='app', owner_role='owner')
     if changed:
-        with pytest.raises(QualificationUnavailable, match='active_identity_changed'):
+        with pytest.raises(QualificationUnavailable, match='issuance_current_changed' if aborted
+                           else 'active_identity_changed'):
             await tick
     else:
         assert await tick == 'NOT_REQUIRED'
         assert locks == ['shared', 'released']
-    assert world.events.count('readonly-precheck') == 1
+    assert world.events.count('readonly-precheck') == (0 if changed and aborted else 1)
     assert world.identity == world.original_identity and world.spawns == 0 and world.renders == []
 
 

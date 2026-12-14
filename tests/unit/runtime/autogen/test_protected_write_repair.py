@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from agent_hub.capabilities.runtime import RuntimeCapabilityError
+from agent_hub.harness.types import HarnessToolCallResult
 from agent_hub.models.gateway import GatewayCompletion
 from agent_hub.models.types import ModelRequest, ToolCall
 from agent_hub.runtime.autogen.adapter import AutoGenDiscussionRuntime
@@ -51,8 +52,10 @@ class CorrectingModel(ScopedModel):
         return answer
 
 
-@pytest.mark.parametrize('repeat', [False, True])
-async def test_real_discussion_corrects_without_mutating_checks(tmp_path: Path, repeat: bool) -> None:
+@pytest.mark.parametrize(('repeat', 'approval'), [(False, False), (True, False), (False, True)])
+async def test_real_discussion_corrects_without_mutating_checks(
+    tmp_path: Path, repeat: bool, approval: bool,
+) -> None:
     ctx, configured = action_context(), plan()
     owner, reviewer = configured.participants
     configured = replace(configured, selector_model="selector", max_turns=14, participants=(
@@ -62,7 +65,32 @@ async def test_real_discussion_corrects_without_mutating_checks(tmp_path: Path, 
     backend.process = ProcessBackend(tmp_path)
     model.repeat = repeat
     runner = AutoGenDiscussionRuntime(model, configured, capability_gateway=backend)
+    if approval:
+        gate = runner._tool_gateway
+
+        class Pause:
+            async def invoke(self, tenant_id: Any, request: Any, **kwargs: Any) -> HarnessToolCallResult:
+                if request.tool_name == 'project.verify':
+                    return HarnessToolCallResult(call_id=request.call_id, tool_name=request.tool_name,
+                        status='failed', failure_reason='capability requires approval',
+                        payload={'approval_id': 'approval_check'})
+                assert gate is not None
+                return await gate.invoke(tenant_id, request, **kwargs)
+
+        runner._tool_gateway = Pause()
+        _ = [event async for event in runner.run(ctx)]
+        paused = await runner.save_checkpoint()
+        assert backend.calls == ['project.inspect']
+        model = CorrectingModel()
+        runner = AutoGenDiscussionRuntime(model, configured, capability_gateway=backend,
+                                          artifact_repository=runner._repository)
+        await runner.restore_checkpoint(paused)
+        ctx = ctx.model_copy(update={'checkpoint': paused})
     events = [event async for event in runner.run(ctx)]
+    if approval:
+        assert model.requests, (backend.calls, [(event.kind, event.reason) for event in events[-3:]])
+        writer = next(r for r in model.requests if r.logical_model != 'selector')
+        assert any('FIXTURE_FAILURE' in str(m.content) and m.role == 'user' for m in writer.messages)
     assert backend.calls[:3] == ['project.inspect', 'project.verify', 'blocked']
     if repeat:
         assert events[-1].kind is EventKind.RUNTIME_FAILED
@@ -134,6 +162,14 @@ def test_generated_failure_keeps_one_writer_without_granting_progress(defect: st
     assert writer_can_continue(ctx, 'engineer', rows, artifacts, TOOLS)
     assert not engineering_work_progress(ctx, tool_entries=rows, artifacts=artifacts, allowed_tools=TOOLS)
     assert rejected_edit_for_prefix(ctx, row, rows, {str(a.id): a for a in artifacts}) is None
+    from agent_hub.runtime.autogen.project_repair_phase import source_failure_feedback
+
+    repair = ctx.model_copy(update={'routing_decision': {**ctx.routing_decision,
+        'engineering_auto_repair_version': 1, 'source': 'self_repair', 'self_repair_accepted': True}})
+    source_phase: dict[str, JsonValue] = {'source_tool_count': 2, 'failure_tool_position': 1,
+        'failure_artifact_id': rows[1]['artifact_id'], 'failure_artifact_sha256': rows[1]['artifact_sha256']}
+    diagnosis = source_failure_feedback(repair, phase=source_phase, tools=rows, artifacts=artifacts, allowed_tools=TOOLS)
+    assert diagnosis is not None and diagnosis[0].id == artifacts[0].id
     append_result(rows, artifacts, 'workspace.write_text', {
         'path': 'src/ledger.cjs', 'size_bytes': 22, 'sha256': 'e' * 64})
     assert writer_can_continue(ctx, 'engineer', rows, artifacts, TOOLS)

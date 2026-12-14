@@ -729,8 +729,12 @@ async def _settled_active(io: RootPublicationIO, *, database: str, application_r
         store = RootFileStore()
         base, _ = store.installation()
         if io.issuance() is not None:
-            head, _ = IssuanceLedger(io, max_lifetime_seconds=base.max_lifetime_seconds)._head()
-            if head['phase'] != 'COMPLETED':
+            head, claim = IssuanceLedger(io, max_lifetime_seconds=base.max_lifetime_seconds)._head()
+            if head['phase'] == 'ABORTED':
+                # Match IssuanceLedger.recover: the unpublished claim must still
+                # refer to the current manifest. No recovery or publication here.
+                _need(io.current() == claim.expected_manifest, 'issuance_current_changed')
+            elif head['phase'] != 'COMPLETED':
                 return False
         pg = RootPostgresEX(database=database, application_role=application_role, owner_role=owner_role,
                             tenant_id=base.tenant_id, unix_socket=unix_socket, port=port,
