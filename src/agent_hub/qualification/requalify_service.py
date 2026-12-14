@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
+from .barrier import BarrierSnapshot
 from .bootstrap import _render_first_records, _require_current_release, _Writer
 from .collector import dependency_roots, inventory, validate_inventories
 from .configuration import (
@@ -151,7 +152,7 @@ def _native_finalizer(io: RootPublicationIO, pg: RootPostgresEX, pending: Pendin
 
 async def _control_read(pg: RootPostgresEX) -> dict[str, object]:
     """Bounded fixed read only. The subsequent EX transaction repeats all facts."""
-    pg._require()
+    pg.require_control_reader()
     sql = (b"BEGIN READ ONLY; SET LOCAL statement_timeout='5000ms'; "
            b"SELECT json_build_object('epoch',epoch,'policy_sha256',policy_sha256,'state',state,"
            b"'tenant_id',tenant_id::text,'protected_secret_ids',ARRAY(SELECT s::text FROM "
@@ -703,6 +704,44 @@ def _terminal_unknown(io: RootPublicationIO, store: RootFileStore) -> bool:
     return head['phase'] == 'HELD_UNKNOWN' and head['next_manifest'] is not None
 
 
+def _check_active(store: RootFileStore, identity: BarrierSnapshot, control: Mapping[str, object],
+                  renewal: Claim | None = None) -> None:
+    policy, digest = store.effective_installation()
+    _need(control.get('policy_sha256') == digest == identity.policy_sha256
+          and control.get('epoch') == identity.epoch and identity.state == 'ACTIVE'
+          and control.get('tenant_id') == str(policy.tenant_id)
+          and control.get('protected_secret_ids') == sorted(
+              ref.removeprefix('secret://') for ref in policy.secret_fingerprints)
+          and (renewal is None or renewal.policy_sha256 == digest and renewal.epoch == identity.epoch),
+          'requalification_active_identity_changed')
+
+
+async def _settled_active(io: RootPublicationIO, *, database: str, application_role: str,
+                          owner_role: str, unix_socket: str | None, port: int) -> bool:
+    """Avoid contending with model readers on a routine tick. No write or grant.
+
+    The issuer lease pins the journal. Any transition is re-read under EX after
+    releasing SH. Ordinary renewal still takes its own full native + PG frame.
+    """
+    async with RootIdentityBackend().shared() as identity:
+        if identity.state != 'ACTIVE':
+            return False
+        store = RootFileStore()
+        base, _ = store.installation()
+        if io.issuance() is not None:
+            head, _ = IssuanceLedger(io, max_lifetime_seconds=base.max_lifetime_seconds)._head()
+            if head['phase'] != 'COMPLETED':
+                return False
+        pg = RootPostgresEX(database=database, application_role=application_role, owner_role=owner_role,
+                            tenant_id=base.tenant_id, unix_socket=unix_socket, port=port,
+                            on_cleanup_unknown=io.mark_cleanup_unknown)
+        control = await _control_read(pg)
+        if control.get('state') != 'ACTIVE':
+            return False
+        _check_active(store, identity, control)
+        return True
+
+
 async def requalify_held(io: RootPublicationIO, *, database: str, application_role: str,
                          owner_role: str, unix_socket: str | None = None, port: int = 5432,
                          recover_only: bool = False, deadline: float | None = None) -> str:
@@ -739,14 +778,7 @@ async def requalify_held(io: RootPublicationIO, *, database: str, application_ro
                               'requalification_recovery_active_control')
                         return await _finish_pending(io, store, pg, predecessor=None, deadline=deadline)
                     renewal = claim
-            policy, digest = store.effective_installation()
-            _need(control.get('policy_sha256') == digest == identity.policy_sha256
-                  and control.get('epoch') == identity.epoch and identity.state == 'ACTIVE'
-                  and control.get('tenant_id') == str(policy.tenant_id)
-                  and control.get('protected_secret_ids') == sorted(
-                      ref.removeprefix('secret://') for ref in policy.secret_fingerprints)
-                  and (renewal is None or renewal.policy_sha256 == digest and renewal.epoch == identity.epoch),
-                  'requalification_active_identity_changed')
+            _check_active(store, identity, control, renewal)
             return 'NOT_REQUIRED'
         if control.get('state') != 'REQUALIFICATION_REQUIRED' or identity.state == 'HELD_UNKNOWN':
             return 'HELD_UNKNOWN'
@@ -789,5 +821,8 @@ async def requalify(*, database: str, application_role: str, owner_role: str,
                      recover_only: bool = False, deadline: float | None = None) -> str:
     """Explicit installed service call; importing this module performs no IO."""
     async with RootPublicationIO() as io:
+        if not recover_only and await _settled_active(io, database=database, application_role=application_role,
+                                                     owner_role=owner_role, unix_socket=unix_socket, port=port):
+            return 'NOT_REQUIRED'
         return await requalify_held(io, database=database, application_role=application_role,
             owner_role=owner_role, unix_socket=unix_socket, port=port, recover_only=recover_only, deadline=deadline)

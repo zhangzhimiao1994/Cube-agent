@@ -491,6 +491,90 @@ async def test_expired_after_known_quiet_stays_negative_on_wall_clock_rollback(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('changed', [False, True])
+async def test_online_tick_with_model_reader_checks_control_without_identity_upgrade(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
+    world = World(api, monkeypatch)
+    world.control.update(state='ACTIVE', epoch=7 if changed else 6)
+    backend = api.RootIdentityBackend
+    locks: list[str] = []
+
+    class BusyIdentity(backend):  # type: ignore[misc,valid-type]
+        @asynccontextmanager
+        async def shared(self) -> AsyncIterator[SimpleNamespace]:
+            locks.append('shared')
+            yield self._snapshot()
+            locks.append('released')
+
+        def exclusive(self) -> None:
+            pytest.fail('a live model reader prevents acquiring identity EX')
+
+    @asynccontextmanager
+    async def issuer() -> AsyncIterator[object]:
+        yield world.io
+
+    monkeypatch.setattr(api, 'RootIdentityBackend', BusyIdentity)
+    monkeypatch.setattr(api, 'RootPublicationIO', issuer)
+    tick = api.requalify(database='fixture', application_role='app', owner_role='owner')
+    if changed:
+        with pytest.raises(QualificationUnavailable, match='active_identity_changed'):
+            await tick
+    else:
+        assert await tick == 'NOT_REQUIRED'
+        assert locks == ['shared', 'released']
+    assert world.events.count('readonly-precheck') == 1
+    assert world.identity == world.original_identity and world.spawns == 0 and world.renders == []
+
+
+@pytest.mark.asyncio
+async def test_online_tick_releases_shared_before_rechecking_negative(
+    api: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = World(api, monkeypatch)
+    locks: list[str] = []
+    backend = api.RootIdentityBackend
+
+    class TrackingIdentity(backend):  # type: ignore[misc,valid-type]
+        @asynccontextmanager
+        async def shared(self) -> AsyncIterator[SimpleNamespace]:
+            locks.append('shared')
+            try:
+                yield self._snapshot()
+            finally:
+                locks.append('released')
+
+    @asynccontextmanager
+    async def issuer() -> AsyncIterator[object]:
+        yield world.io
+
+    async def transition(io: object, **kwargs: object) -> str:
+        assert io is world.io and locks == ['shared', 'released']
+        assert kwargs['recover_only'] is False
+        locks.append('transition')
+        return 'RECHECK'
+
+    monkeypatch.setattr(api, 'RootIdentityBackend', TrackingIdentity)
+    monkeypatch.setattr(api, 'RootPublicationIO', issuer)
+    monkeypatch.setattr(api, 'requalify_held', transition)
+    assert await api.requalify(database='fixture', application_role='app', owner_role='owner') == 'RECHECK'
+    assert locks[-1] == 'transition'
+    assert world.control['state'] == 'REQUALIFICATION_REQUIRED'
+
+
+@pytest.mark.asyncio
+async def test_shared_control_read_does_not_authorize_pg_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pgmod, 'harden_root_process', lambda: None)
+    monkeypatch.setattr(pgmod, 'require_native_shared', lambda: None)
+    monkeypatch.setattr(pgmod, '_held', SimpleNamespace(get=lambda: SimpleNamespace(exclusive=False)))
+    pg = pgmod.RootPostgresEX(database='fixture', application_role='app', owner_role='owner',
+                             tenant_id=UUID(int=1))
+    pg.require_control_reader()
+    with pytest.raises(QualificationUnavailable, match='identity_ex_required'):
+        await pg.__aenter__()
+
+
+@pytest.mark.asyncio
 async def test_active_noop_keeps_identity_bytes_and_never_opens_mutating_session(
     api: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

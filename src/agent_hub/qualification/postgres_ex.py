@@ -187,14 +187,18 @@ class RootPostgresEX:
             'application_name': self.application_name, 'backend_pid': self.live['backend_pid'],
             'transaction_id': self.live['transaction_id']})
 
-    def _require(self) -> None:
+    def require_control_reader(self) -> None:
+        """Only the fixed, read-only control query can use a shared lease."""
         harden_root_process()
         require_native_shared()
+        _need(self._pid == os.getpid() and (self._task is None or self._task is asyncio.current_task()),
+              'requalification_transaction_owner')
+
+    def _require(self) -> None:
+        self.require_control_reader()
         held = _held.get()
         _need(held is not None and held.exclusive and held.lease.exclusive,
               'requalification_identity_ex_required')
-        _need(self._pid == os.getpid() and (self._task is None or self._task is asyncio.current_task()),
-              'requalification_transaction_owner')
 
     async def __aenter__(self) -> Self:
         self._require()
