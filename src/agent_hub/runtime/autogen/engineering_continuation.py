@@ -67,7 +67,7 @@ def _validated(
         name, actor, status = (cast(str, row[key]) for key in ('name', 'actor', 'status'))
         if name == 'workspace.list':
             _inventory(result)
-        elif name == 'workspace.write_text':
+        elif name == 'workspace.write_text' and status == 'succeeded':
             _written(result)
         elif name in _READ_ONLY and result.get('truncated', False) is not False:
             raise ValueError('engineering continuation observation is incomplete')
@@ -92,10 +92,10 @@ def draft_action(
         return None
     tools = allowed_tools[writers[0]]
     files: dict[str, _Metadata] | None = None
-    for _, name, _, result in outcomes:
+    for _, name, status, result in outcomes:
         if name == 'workspace.list':
             files = _inventory(result)
-        elif name == 'workspace.write_text' and files is not None:
+        elif name == 'workspace.write_text' and status == 'succeeded' and files is not None:
             item = _written(result)
             files[item[0]] = item
     if files is None:
@@ -129,6 +129,8 @@ def writer_can_continue(
     if name == 'workspace.bundle':
         return False
     if status == 'failed':
+        if name == 'workspace.write_text' and 'protected_write_rejection' in result:
+            return True  # _validated checked the original failure and the one-correction boundary.
         if (name != 'project.verify' or 'generated_project_preparation' in context.routing_decision
                 or not isinstance(result.get('generated_draft_rejection'), Mapping)):
             return False
@@ -141,10 +143,10 @@ def writer_can_continue(
         return True
     if name == 'workspace.write_text':
         known: dict[str, _Metadata] = {}
-        for _, prior_name, _, prior in outcomes[:-1]:
+        for _, prior_name, prior_status, prior in outcomes[:-1]:
             if prior_name == 'workspace.list':
                 known = _inventory(prior)
-            elif prior_name == 'workspace.write_text':
+            elif prior_name == 'workspace.write_text' and prior_status == 'succeeded':
                 item = _written(prior)
                 known[item[0]] = item
         latest = _written(result)

@@ -129,6 +129,8 @@ from agent_hub.runtime.autogen.engineering_delivery import (
     managed_node_repair_selected,
     managed_node_verification_state,
     managed_node_verify_deferred,
+    protected_write_feedback,
+    rejected_edit_for_prefix,
 )
 from agent_hub.runtime.autogen.model_rejection import (
     RejectedModelRecord,
@@ -169,6 +171,7 @@ from agent_hub.runtime.contracts import (
     TaskContext,
     is_structured_role_message,
 )
+from agent_hub.runtime.crew.workspace_maintenance_delivery import PROTECTED_WORKSPACE_WRITE_REASON
 from agent_hub.runtime.engineering_actions import required_engineering_action
 from agent_hub.runtime.execution_failure import (
     execution_failure_result as _execution_failure_result,
@@ -1032,7 +1035,12 @@ class _DiscussionDurability:
                 artifact, context=server_context, actor=actor,
             ) != result):
                 raise RuntimeExecutionError("durable generated draft failure evidence is invalid")
-            if (status == "failed" and not draft
+            protected = "protected_write_rejection" in result
+            if protected and (status != "failed" or not replay_safe or rejected_edit_for_prefix(
+                server_context, entry, self.tool_entries[:position], self._artifacts,
+            ) != result):
+                raise RuntimeExecutionError("durable capability failure evidence is invalid")
+            if (status == "failed" and not draft and not protected
                     and not (retry_feedback is not None and result == retry_feedback)
                     and _execution_failure_result(result, tool_name=name) != result):
                 raise RuntimeExecutionError("durable capability failure evidence is invalid")
@@ -1989,6 +1997,11 @@ def _recoverable_tool_failure(
         if _execution_failure_result(artifact.content.get("result"), tool_name=event.tool_name) is not None:
             return True
         result = artifact.content.get("result")
+        if isinstance(result, Mapping) and "protected_write_rejection" in result:
+            failure = next((a for a in artifacts if str(a.id) == result["protected_write_rejection"]), None)
+            return event.tool_name == "workspace.write_text" and protected_write_feedback(
+                context, artifact.producer, artifact.content.get("arguments_sha256"), failure,
+            ) == result
         if (event.tool_name == "workspace.write_text" and managed_node_lock_write_rejected(result)
                 and managed_node_repair_selected(context)
                 or event.tool_name in {"project.verify", "workspace.bundle"}
@@ -2263,7 +2276,8 @@ class GatewayCapabilityTool(BaseTool[_DynamicToolArguments, _DynamicToolResult])
         )
         if replayed is not None:
             draft = "generated_draft_rejection" in replayed
-            failed = draft or _execution_failure_result(replayed, tool_name=self.name) == replayed
+            failed = (draft or "protected_write_rejection" in replayed
+                      or _execution_failure_result(replayed, tool_name=self.name) == replayed)
             artifact = next((
                 item for item in self._durability.artifacts
                 if item.producer == self._actor
@@ -2418,6 +2432,8 @@ class GatewayCapabilityTool(BaseTool[_DynamicToolArguments, _DynamicToolResult])
                 self._durability.failure_reason = _GENERATED_DRAFT_NO_PROGRESS
                 raise RuntimeExecutionError(_GENERATED_DRAFT_NO_PROGRESS)
             raise _ExecutionObservationError(draft_feedback)
+        if "protected_write_rejection" in tool_result.payload:
+            raise RuntimeExecutionError("unexpected repair observation from capability")
         if tool_result.status != "succeeded" or has_draft or managed_node_verify_deferred(tool_result.payload):
             execution_failure = (
                 _execution_failure_result(tool_result.payload, tool_name=self.name)
@@ -2426,6 +2442,15 @@ class GatewayCapabilityTool(BaseTool[_DynamicToolArguments, _DynamicToolResult])
                 and not has_draft
                 else None
             )
+            if (self.name == "workspace.write_text" and tool_result.status == "failed"
+                    and tool_result.failure_reason == PROTECTED_WORKSPACE_WRITE_REASON
+                    and tool_result.call_id == tool_request.call_id and tool_result.tool_name == self.name
+                    and not tool_result.truncated and not tool_result.payload and replay_safe):
+                position = self._durability._tool_cursor
+                execution_failure = rejected_edit_for_prefix(
+                    self._server_context, self._durability.tool_entries[position],
+                    self._durability.tool_entries[:position], self._durability._artifacts,
+                )
             if execution_failure is not None:
                 artifact = Artifact(
                     id=uuid4(), type="tool_result", producer=self._actor,
@@ -5853,7 +5878,9 @@ class AutoGenDiscussionRuntime:
             if entry.get("status") != "failed":
                 if draft:
                     raise RuntimeExecutionError("durable generated draft failure evidence is invalid")
-                if managed_node_lock_write_rejected(result):
+                if managed_node_lock_write_rejected(result) or (
+                    isinstance(result, Mapping) and "protected_write_rejection" in result
+                ):
                     raise RuntimeExecutionError("durable capability failure evidence is invalid")
                 continue
             arguments_hash = entry.get("arguments_hash")
@@ -5862,6 +5889,10 @@ class AutoGenDiscussionRuntime:
                 if draft and artifact is not None else None
             )
             deferred = None
+            if isinstance(result, Mapping) and "protected_write_rejection" in result:
+                deferred = rejected_edit_for_prefix(context, entry, tools[:position], by_id)
+                if deferred != result:
+                    raise RuntimeExecutionError("durable capability failure evidence is invalid")
             if checkpoint.state.get("engineering_action_version") == 1 and managed_node_verify_deferred(result):
                 node = managed_node_verification_state(
                     context, tool_entries=tools[:position], artifacts=artifacts, allowed_tools=allowed_by_actor,

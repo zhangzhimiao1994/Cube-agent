@@ -30,6 +30,7 @@ from agent_hub.runtime.contracts import (
 from agent_hub.runtime.crew.engineering_delivery import _successful_source
 from agent_hub.runtime.crew.workspace_maintenance_delivery import _file_metadata
 from agent_hub.runtime.engineering_actions import EngineeringProgress
+from agent_hub.runtime.execution_failure import execution_failure_result
 from agent_hub.runtime.generated_draft_feedback import generated_draft_artifact_feedback
 from agent_hub.runtime.generated_project_history import (
     generated_delivery_matches,
@@ -153,6 +154,56 @@ def engineering_delivery_required(
             and any("workspace.write_text" in tools for tools in allowed_tools.values()))
 
 
+def protected_write_feedback(
+    context: TaskContext | None, actor: str, arguments_hash: object, failure: Artifact | None,
+) -> Mapping[str, JsonValue] | None:
+    """Bind a rejected edit to the writer's actual failed check, never to a model assertion."""
+    if context is None or context.mode is not TaskMode.DISCUSS:
+        return None
+    version = context.routing_decision.get("engineering_action_version")
+    if (type(version) is not int or version != 1 or not isinstance(arguments_hash, str)
+            or re.fullmatch("[a-f0-9]{64}", arguments_hash) is None
+            or failure is None or failure.type != "tool_result" or failure.producer != actor
+            or failure.content.get("tool_name") != "project.verify"
+            or failure.content_sha256 != failure.recompute_content_sha256()):
+        return None
+    result = failure.content.get("result")
+    if (not isinstance(result, Mapping) or "execution_diagnostic" not in result
+            or execution_failure_result(result, tool_name="project.verify") != result
+            or generated_history_selected(context) and not generated_failure_current(context, result)
+            or python_history_selected(context) and not python_failure_current(context, result)):
+        return None
+    return {
+        "protected_write_rejection": str(failure.id), "status": "failed",
+        "run_id": str(context.run_id), "actor": actor, "arguments_sha256": arguments_hash,
+        "message": "Write rejected before modification. Preserve the original tests, dependency controls "
+                   "and acceptance manifest. Fix the failing check in implementation files under editable_paths "
+                   "only. Do not retry the protected write. Run project.verify again before bundling.",
+    }
+
+
+def rejected_edit_for_prefix(
+    context: TaskContext | None, row: Mapping[str, JsonValue],
+    prefix: Sequence[Mapping[str, JsonValue]], by_id: Mapping[str, Artifact],
+) -> Mapping[str, JsonValue] | None:
+    """Allow one correction per observed failure. Reads do not reset this boundary."""
+    actor = row.get("actor")
+    if (row.get("name") != "workspace.write_text" or row.get("replay_safe") is not True
+            or not isinstance(actor, str)):
+        return None
+    for previous in reversed(prefix):
+        if previous.get("name") == "project.verify" and previous.get("status") == "failed":
+            failure = by_id.get(str(previous.get("artifact_id")))
+            if (failure is None or previous.get("actor") != actor
+                    or previous.get("artifact_sha256") != failure.content_sha256):
+                return None
+            return protected_write_feedback(context, actor, row.get("arguments_hash"), failure)
+        if (previous.get("status") != "succeeded"
+                or previous.get("name") not in ("workspace.read", "workspace.list", "project.inspect")):
+            break
+    return None
+
+
 def engineering_delivery_ready(
     *, run_id: UUID, tool_entries: Sequence[Mapping[str, JsonValue]],
     artifacts: Sequence[Artifact], allowed_tools: Mapping[str, Sequence[str]], require_write: bool = True,
@@ -196,6 +247,10 @@ def engineering_delivery_ready(
         result = artifact.content.get("result")
         if not isinstance(result, Mapping):
             return False
+        if "protected_write_rejection" in result:
+            if status != "failed" or rejected_edit_for_prefix(context, row, tool_entries[:position], by_id) != result:
+                return False
+            continue
         if status == "failed":
             if node is not None and node.accept_lock_write_rejection(name, result):
                 continue
@@ -508,6 +563,11 @@ def _engineering_progress(
         if not isinstance(result, Mapping):
             uncertain = True
             break
+        if "protected_write_rejection" in result:
+            if status != "failed" or rejected_edit_for_prefix(context, row, tool_entries[:position], by_id) != result:
+                uncertain = True
+                break
+            continue
         if status == "failed":
             if node is not None and node.accept_lock_write_rejection(name, result):
                 continue
