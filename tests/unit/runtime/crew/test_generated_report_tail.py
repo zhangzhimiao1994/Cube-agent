@@ -109,6 +109,7 @@ def test_generated_node_reverification_keeps_writer_delivery(generated_node: Cas
     assert phase["verification_artifact_id"] == str(case.artifacts["verify"].id)
     assert phase["bundle_artifact_id"] == str(case.artifacts["bundle"].id)
     assert evidence["verification"] == writer
+    assert evidence["additional_same_source_rechecks_passed"] == 1
     candidate, rows, models = report(case)
     validate_report(
         candidate,
@@ -120,6 +121,27 @@ def test_generated_node_reverification_keeps_writer_delivery(generated_node: Cas
         models=rows,
         model_artifacts=models,
     )
+
+
+def test_completed_dispatch_selects_bound_text_over_native_model_copy(generated_node: Case) -> None:
+    from agent_hub.api.routers.admin import _admin_run_artifacts
+    from agent_hub.runs.repository import _dispatch_answer_id, _public_artifact_payload
+
+    case = generated_node
+    candidate, _, models = report(case)
+    artifacts = [*models.values(), *case.sources.values(), *case.artifacts.values(), candidate]
+    raw = tuple(item.to_payload() for item in artifacts)
+    answer_id = _dispatch_answer_id(case.context, raw)
+    assert answer_id == str(candidate.id)
+    public = tuple(_public_artifact_payload(item) for item in raw)
+    assert "delivery_report_binding" not in str(public)
+    displayed = _admin_run_artifacts(public, run_id=case.context.run_id, dispatch_answer_id=answer_id)
+    assert [a.id for a in displayed if a.presentation == "final_answer"] == [answer_id]
+    assert _dispatch_answer_id(case.context, raw[1:]) is None
+    assert _dispatch_answer_id(case.context, raw[:-1]) is None
+    assert _dispatch_answer_id(case.context, public) is None
+    other = case.context.model_copy(update={"run_id": uuid4()})
+    assert _dispatch_answer_id(other, raw) is None
 
 
 @pytest.fixture

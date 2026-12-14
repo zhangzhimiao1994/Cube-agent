@@ -8421,8 +8421,11 @@ class CrewDispatchRuntime:
                 _fail(str(error))
             # Insert at the native boundary: framework prompt transformations cannot
             # replace this current-run evidence with upstream summary claims.
+            report_prompt = _delivery_report.PROMPT
+            if "verification_history" in outcomes:
+                report_prompt += _delivery_report.HISTORY_PROMPT
             messages.extend((
-                ModelMessage(role="system", content=_delivery_report.PROMPT),
+                ModelMessage(role="system", content=report_prompt),
                 ModelMessage(role="user", content="CURRENT_VERIFIED_DELIVERY_EVIDENCE_JSON="
                              + json.dumps(_mutable_json(outcomes), ensure_ascii=False,
                                           sort_keys=True, separators=(",", ":"))),

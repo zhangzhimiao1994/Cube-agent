@@ -17,6 +17,8 @@ from agent_hub.runtime.artifacts import InMemoryArtifactRepository
 from agent_hub.runtime.contracts import Artifact, EventKind, RuntimeCheckpoint, TaskContext
 from agent_hub.runtime.crew import adapter
 from agent_hub.runtime.crew.plan import DispatchStep
+from agent_hub.skills.sandbox.base import SkillResult
+from agent_hub.skills.sandbox.project import ProjectInvocation
 from tests.unit.capabilities.test_project_verification import Executor
 from tests.unit.capabilities.test_scoped_read import RUN, TENANT
 from tests.unit.runtime.crew import test_framework_parser_boundary as parser_fixtures
@@ -358,6 +360,48 @@ async def test_final_empty_model_fails_without_retry_or_internal_fallback(
     )
 
 
+async def test_report_receives_observed_repair_even_without_upstream_prompt(
+    tmp_path: Path, installed_parser: types.ModuleType,
+) -> None:
+    class FailOnce(Executor):
+        async def run(self, invocation: ProjectInvocation) -> SkillResult:
+            self.failed = not self.calls
+            return await super().run(invocation)
+
+    executor = FailOnce()
+    harness = ActualCapabilityHarness(tmp_path, executor)
+    repository = InMemoryArtifactRepository()
+    model = WorkspaceDeliverySequenceGateway((
+        _workspace_delivery_write_response("index.js", "module.exports = 0;", "first"),
+        verify_response("fail"),
+        *responses(),
+    ))
+    runner = subject(
+        model, harness, repository, installed_parser, strip_prompt=True,
+    )
+    events = [event async for event in runner.run(context())]
+    assert events[-1].kind is EventKind.RUNTIME_COMPLETED
+    assert len(executor.calls) == 2
+    prefix = "CURRENT_VERIFIED_DELIVERY_EVIDENCE_JSON="
+    payload, = [json.loads(message.content.removeprefix(prefix))
+                for message in model.requests[-1].messages
+                if isinstance(message.content, str) and message.content.startswith(prefix)]
+    history = payload["verification_history"]
+    assert history["failed_phase"] == "test"
+    assert history["writes_after_failure"] == ["index.js"]
+    assert history["recheck"] == "passed"
+    assert "execution_diagnostic" not in json.dumps(history)
+    assert "module.exports" not in json.dumps(history)
+    saved = await runner.save_checkpoint()
+    checkpoint = RuntimeCheckpoint.from_payload(json.loads(json.dumps(saved.to_payload())))
+    empty = WorkspaceDeliverySequenceGateway(())
+    restored = subject(empty, harness, repository, installed_parser, strip_prompt=True)
+    await restored.restore_checkpoint(checkpoint)
+    replay = [event async for event in restored.run(context().model_copy(update={"checkpoint": checkpoint}))]
+    assert replay[-1].kind is EventKind.RUNTIME_COMPLETED
+    assert not empty.requests and len(executor.calls) == 2
+
+
 async def test_native_final_request_retains_evidence_when_framework_drops_prompt(
     tmp_path: Path,
     installed_parser: types.ModuleType,
@@ -374,6 +418,7 @@ async def test_native_final_request_retains_evidence_when_framework_drops_prompt
     assert events[-1].kind is EventKind.RUNTIME_COMPLETED
     native_prompt = "\n".join(str(message.content) for message in model.requests[-1].messages)
     assert "verification_receipt_sha256" in native_prompt and "source_sha256" in native_prompt
+    assert "verification_history" not in native_prompt
 
 
 async def test_unknown_final_model_is_never_replayed_or_given_fresh_budget(

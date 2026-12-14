@@ -9857,13 +9857,21 @@ class PersistentAdminResourceService(InMemoryAdminResourceService):
         assert self._run_repository is not None
         list_item = await self._run_list_item(record)
         events = await self._run_repository.events(self._tenant_id, record.id)
-        artifacts = await self._run_repository.artifacts(self._tenant_id, record.id)
+        dispatch_answer_id = None
+        if (record.mode is TaskMode.DISPATCH and record.status is RunStatus.COMPLETED
+                and record.tenant_id == self._tenant_id
+                and (record.routing_decision or {}).get("engineering_dispatch_report_version") == 1):
+            artifacts, dispatch_answer_id = await self._run_repository.dispatch_display_artifacts(record)
+        else:
+            artifacts = await self._run_repository.artifacts(self._tenant_id, record.id)
         if install_visibility is None:
             install_visibility = await self._capability_install_visibility((record,))
         return RunDetailResponse(
             **list_item.model_dump(),
             events=[_admin_run_event(event, source_is_public=True) for event in events],
-            artifacts=_admin_run_artifacts(artifacts, run_id=record.id),
+            artifacts=_admin_run_artifacts(
+                artifacts, run_id=record.id, dispatch_answer_id=dispatch_answer_id,
+            ),
             explicit_details={
                 "source": "database",
                 "version": str(record.version),
@@ -17980,11 +17988,15 @@ def _admin_run_artifacts(
     artifacts: Iterable[dict[str, object]],
     *,
     run_id: UUID | None = None,
+    dispatch_answer_id: str | None = None,
 ) -> list[RunArtifactResponse]:
     responses: list[RunArtifactResponse] = []
     seen_download_urls: set[str] = set()
     for artifact in artifacts:
         response = _admin_run_artifact(artifact, run_id=run_id)
+        if (response.id == dispatch_answer_id and response.kind == "text"
+                and response.presentation is None and response.text and not response.download_url):
+            response = response.model_copy(update={"presentation": "final_answer"})
         if response.download_url is not None:
             if response.download_url in seen_download_urls:
                 continue

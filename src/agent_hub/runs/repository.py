@@ -3787,6 +3787,24 @@ class RunRepository:
             ).all()
             return tuple(_public_artifact_payload(dict(row.payload)) for row in rows)
 
+    async def dispatch_display_artifacts(
+        self, record: RunRecord,
+    ) -> tuple[tuple[dict[str, object], ...], str | None]:
+        """Resolve the final answer before removing the private binding, in one read."""
+        raw = await self.raw_artifacts(record.tenant_id, record.id)
+        public = tuple(_public_artifact_payload(item) for item in raw)
+        if record.mode is not TaskMode.DISPATCH or record.status is not RunStatus.COMPLETED:
+            return public, None
+        try:
+            context = TaskContext(
+                run_id=record.id, tenant_id=record.tenant_id, mode=record.mode,
+                actor_id=record.actor_id, actor_role=record.actor_role, request=record.request,
+                routing_decision=cast(Mapping[str, JsonValue], record.routing_decision or {}),
+            )
+        except (TypeError, ValueError):
+            return public, None
+        return public, _dispatch_answer_id(context, raw)
+
     async def raw_artifacts(
         self, tenant_id: UUID, run_id: UUID, *, session: AsyncSession | None = None,
     ) -> tuple[dict[str, object], ...]:
@@ -5007,6 +5025,32 @@ def _event_with_failure_diagnostic(event: RunEvent) -> RunEvent:
         **payload,
     }
     return event.model_copy(update={"payload": payload})
+
+
+def _dispatch_answer_id(
+    context: TaskContext, raw: tuple[dict[str, object], ...],
+) -> str | None:
+    from agent_hub.runtime.crew.delivery_report import (
+        BINDING,
+        candidate_content_matches,
+        final_evidence,
+    )
+
+    try:
+        artifacts = tuple(Artifact.from_payload(item) for item in raw)
+        # A model_response can have exactly the same text. Only select the
+        # published synthesis with its own current-run tool and model lineage.
+        report, = (
+            item for item in artifacts if item.type == "text" and BINDING in item.content
+            and item.producer == "final_synthesizer"
+        )
+        text = report.content.get("text")
+        if type(text) is not str or not candidate_content_matches(report, text):
+            return None
+        final_evidence(report, context, artifacts)
+        return str(report.id)
+    except (TypeError, ValueError, KeyError, RecursionError):
+        return None
 
 
 def _public_artifact_payload(payload: dict[str, object]) -> dict[str, object]:
