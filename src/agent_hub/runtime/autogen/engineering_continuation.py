@@ -10,7 +10,11 @@ from agent_hub.runtime.autogen.engineering_delivery import _READ_ONLY, engineeri
 from agent_hub.runtime.contracts import Artifact, JsonValue, TaskContext, _canonical_json_bytes
 from agent_hub.runtime.crew.workspace_maintenance_delivery import _file_metadata
 from agent_hub.runtime.engineering_actions import EngineeringProgress
-from agent_hub.runtime.progress import workspace_progress_key
+from agent_hub.runtime.progress import (
+    has_workspace_read_not_found_marker,
+    is_workspace_read_not_found,
+    workspace_progress_key,
+)
 
 ENGINEERING_CONTINUATION_POLICY = 'engineering_writer_continuation_version'
 ENGINEERING_CONTINUATION_VERSION = 1
@@ -103,7 +107,12 @@ def draft_action(
     return 'workspace.write_text' if 'ACCEPTANCE.json' not in files else None
 
 
-def _read_key(name: str, result: Mapping[str, JsonValue]) -> object:
+def _read_key(name: str, result: Mapping[str, JsonValue]) -> object | None:
+    if has_workspace_read_not_found_marker(name, result):
+        if not is_workspace_read_not_found(result):
+            raise ValueError('engineering continuation read metadata is invalid')
+        # Missing paths survive replay but never earn another writer turn.
+        return None
     if name in {'workspace.read', 'workspace_read'} and (
         type(result.get('path')) is not str or type(result.get('text')) is not str
     ):
@@ -153,8 +162,10 @@ def writer_can_continue(
         return known.get(latest[0]) != latest
     if name in _READ_ONLY:
         latest_key = _read_key(name, result)
-        return all(_read_key(prior_name, prior) != latest_key
-                   for _, prior_name, _, prior in outcomes[:-1] if prior_name in _READ_ONLY)
+        return latest_key is not None and all(
+            _read_key(prior_name, prior) != latest_key
+            for _, prior_name, _, prior in outcomes[:-1] if prior_name in _READ_ONLY
+        )
     return False
 
 
