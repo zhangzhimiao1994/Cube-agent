@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import stat
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from types import TracebackType
 from typing import Protocol, Self, cast
@@ -70,6 +72,52 @@ class _ResourceLimits(Protocol):
 
 class _Groups(Protocol):
     def getgrnam(self, name: str) -> _Group: ...
+
+
+def _publish_exclusive(
+    parent: int, name: str, raw: bytes, *, require_held: Callable[[], None], short_write: str
+) -> bool:
+    """Return False only for a contended link. The caller syncs the held directory."""
+    import grp
+
+    tmpfile = getattr(os, "O_TMPFILE", 0)
+    _need(tmpfile > 0, "publication_tmpfile_unavailable")
+    posix = cast(_PosixPublication, os)
+    gid = cast(_Groups, grp).getgrnam("agent-hub").gr_gid
+    # O_EXCL would make an O_TMPFILE inode impossible to link.
+    flags = os.O_WRONLY | tmpfile | posix.O_NOFOLLOW | posix.O_CLOEXEC
+    fd = os.open(".", flags, 0o600, dir_fd=parent)
+    try:
+        posix.fchown(fd, 0, gid)
+        posix.fchmod(fd, 0o640)
+        remaining = memoryview(raw)
+        while remaining:
+            count = os.write(fd, remaining)
+            _need(0 < count <= len(remaining), short_write)
+            remaining = remaining[count:]
+        os.fsync(fd)
+        info = os.fstat(fd)
+        _need(
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and info.st_size == len(raw)
+            and info.st_uid == 0 and info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o640,
+            "publication_tmpfile_identity",
+        )
+        require_held()
+        try:
+            # Linux linkat follows only our open source fd. No named staging
+            # file, no destination lookup before creation, no fallback.
+            os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=parent, follow_symlinks=True)
+        except FileExistsError:
+            return False
+        linked = os.fstat(fd)
+        check_leaf(linked, maximum=len(raw))
+        _need(
+            stamp(linked) == stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+            "publication_leaf_replaced",
+        )
+        return True
+    finally:
+        os.close(fd)
 
 
 class PublicationIO(Protocol):
@@ -410,39 +458,15 @@ class RootPublicationIO:
         _name(name)
         _need(0 < len(raw) <= 131072, "publication_size")
         configuration_before = self._configuration_snapshot()
-        import grp
 
         with namespace.held() as parent:
-            fd = -1
-            try:
-                posix = cast(_PosixPublication, os)
-                fd = os.open(
-                    name,
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | posix.O_NOFOLLOW
-                    | posix.O_CLOEXEC,
-                    0o600,
-                    dir_fd=parent,
-                )
-                posix.fchown(fd, 0, cast(_Groups, grp).getgrnam("agent-hub").gr_gid)
-                posix.fchmod(fd, 0o640)
-                offset = 0
-                while offset < len(raw):
-                    count = os.write(fd, raw[offset:])
-                    _need(count > 0, "publication_short_write")
-                    offset += count
-                os.fsync(fd)
-                check_leaf(os.fstat(fd), maximum=131072)
-            except FileExistsError:
+            if not _publish_exclusive(
+                parent, name, raw, require_held=self._require_issuer, short_write="publication_short_write"
+            ):
                 _need(
                     audit and namespace.read(name, maximum=MAX_JOURNAL) == raw,
                     "publication_destination_exists",
                 )
-            finally:
-                if fd >= 0:
-                    os.close(fd)
             os.fsync(parent)
         return self._configuration_delta(configuration_before, namespace, name, raw)
 

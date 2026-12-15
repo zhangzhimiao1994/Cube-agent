@@ -8,10 +8,10 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable
-from typing import Protocol, cast
+from typing import Protocol
 
 from .lifecycle import _need
-from .publication import _Groups, _PosixPublication, harden_root_process
+from .publication import _publish_exclusive, harden_root_process
 from .replacement import MAX_INTENT_BYTES, ReplacementIntent, parse_intent
 from .store import RootFileStore, RootNamespace, _name, stamp
 
@@ -132,21 +132,11 @@ class RootReplacementIO:
     def _create(self, root: RootNamespace, name: str, raw: bytes, *, identical: bool) -> None:
         self.require_held();_name(name)
         _need(0<len(raw)<=MAX_INTENT_BYTES,'replacement_write_size')
-        import grp
-        posix=cast(_PosixPublication,os)
         with root.held() as parent:
-            fd=-1
-            try:
-                fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|posix.O_NOFOLLOW|posix.O_CLOEXEC,0o600,dir_fd=parent)
-                posix.fchown(fd,0,cast(_Groups,grp).getgrnam('agent-hub').gr_gid);posix.fchmod(fd,0o640)
-                offset=0
-                while offset<len(raw):
-                    count=os.write(fd,raw[offset:]);_need(count>0,'replacement_short_write');offset+=count
-                os.fsync(fd)
-            except FileExistsError:
+            if not _publish_exclusive(
+                parent, name, raw, require_held=self.require_held, short_write='replacement_short_write'
+            ):
                 _need(identical and root.read(name,maximum=MAX_INTENT_BYTES)==raw,'replacement_record_conflict')
-            finally:
-                if fd>=0: os.close(fd)
             os.fsync(parent)
 
     def create_record(self, name: str, raw: bytes) -> None:
