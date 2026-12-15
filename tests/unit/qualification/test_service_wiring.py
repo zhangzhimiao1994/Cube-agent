@@ -1,7 +1,9 @@
 """Real maintain dispatch and held-frame call order; modeled Root/SQL boundary."""
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -10,6 +12,18 @@ from typing import Any, Self
 import pytest
 
 from agent_hub.qualification import configuration, replacement, requalify_service, service, store
+
+
+def test_installed_maintain_exposes_direct_requalification_to_rootfs_preflight() -> None:
+    """The native layout verifier inspects maintain's AST without importing the service."""
+    module = ast.parse(inspect.getsource(service))
+    entry, = (node for node in module.body
+              if isinstance(node, ast.AsyncFunctionDef) and node.name == 'maintain')
+    assert any(
+        isinstance(node, ast.Await) and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name) and node.value.func.id == 'requalify'
+        for node in ast.walk(entry)
+    )
 
 
 @pytest.mark.asyncio

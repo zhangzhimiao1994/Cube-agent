@@ -88,46 +88,42 @@ async def maintain(*, recover_only: bool = False) -> str:
     # Direct recovery and the CLI must share the same per-call lifetime.
     # Only parsing is reused. Each snapshot still reads and verifies its inputs.
     with reuse_policy_parsing(), reuse_projection_intent_parsing():
-        return await _maintain(recover_only=recover_only, deadline=deadline)
-
-
-async def _maintain(*, recover_only: bool, deadline: float) -> str:
-    from .requalify_service import requalify
-    url = database_url(RootNamespace(Path('/etc/agent-hub')).read('secrets.env', maximum=131072))
-    owner_engine=create_async_engine(url,echo=False,hide_parameters=True)
-    try:
-        async with owner_engine.connect() as connection:
-            owner=await connection.scalar(text("SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname='agent_hub_qualification'"))
-        database, application_role = url.database, url.username
-        _need(type(owner) is str and type(database) is str and type(application_role) is str,
-              'maintenance_database_owner_missing')
-        assert isinstance(owner,str) and database is not None and application_role is not None
-        socket=url.query.get('host')
-        _need(socket is None or type(socket) is str,'maintenance_database_socket')
-        assert socket is None or isinstance(socket,str)
-        outcome=await requalify(database=database,application_role=application_role,owner_role=owner,
-            unix_socket=socket,port=url.port or 5432,recover_only=recover_only,deadline=deadline)
-        if outcome!='NOT_REQUIRED': return outcome
-    finally:
-        await owner_engine.dispose()
-    async with RootPublicationIO() as io:
-        store = RootFileStore()
-        policy, digest = store.effective_installation()
-        engine = create_async_engine(url, echo=False, hide_parameters=True,
-            connect_args={'server_settings': {'application_name': 'agent-hub-qualification'}})
+        from .requalify_service import requalify
+        url = database_url(RootNamespace(Path('/etc/agent-hub')).read('secrets.env', maximum=131072))
+        owner_engine=create_async_engine(url,echo=False,hide_parameters=True)
         try:
-            sessions = async_sessionmaker(engine, expire_on_commit=False)
-            ancestry = OriginalChainVerifier(RootProofRepository(policy), policy).verify_installed()
-            @asynccontextmanager
-            async def held_frame() -> AsyncIterator[PGIdentityFrame]:
-                async with root_identity_frame(store,sessions) as frame:
-                    await io.recover_replacements(frame)
-                    yield frame
-            service = MaintenanceService(io, policy, digest, held_frame,
-                NativeLiveCollector(policy, ancestry), OnlineIssuer(ancestry, policy))
-            return await service.run(recover_only=recover_only)
+            async with owner_engine.connect() as connection:
+                owner=await connection.scalar(text("SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname='agent_hub_qualification'"))
+            database, application_role = url.database, url.username
+            _need(type(owner) is str and type(database) is str and type(application_role) is str,
+                  'maintenance_database_owner_missing')
+            assert isinstance(owner,str) and database is not None and application_role is not None
+            socket=url.query.get('host')
+            _need(socket is None or type(socket) is str,'maintenance_database_socket')
+            assert socket is None or isinstance(socket,str)
+            outcome=await requalify(database=database,application_role=application_role,owner_role=owner,
+                unix_socket=socket,port=url.port or 5432,recover_only=recover_only,deadline=deadline)
+            if outcome!='NOT_REQUIRED': return outcome
         finally:
-            await engine.dispose()
+            await owner_engine.dispose()
+        async with RootPublicationIO() as io:
+            store = RootFileStore()
+            policy, digest = store.effective_installation()
+            engine = create_async_engine(url, echo=False, hide_parameters=True,
+                connect_args={'server_settings': {'application_name': 'agent-hub-qualification'}})
+            try:
+                sessions = async_sessionmaker(engine, expire_on_commit=False)
+                ancestry = OriginalChainVerifier(RootProofRepository(policy), policy).verify_installed()
+                @asynccontextmanager
+                async def held_frame() -> AsyncIterator[PGIdentityFrame]:
+                    async with root_identity_frame(store,sessions) as frame:
+                        await io.recover_replacements(frame)
+                        yield frame
+                service = MaintenanceService(io, policy, digest, held_frame,
+                    NativeLiveCollector(policy, ancestry), OnlineIssuer(ancestry, policy))
+                return await service.run(recover_only=recover_only)
+            finally:
+                await engine.dispose()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
