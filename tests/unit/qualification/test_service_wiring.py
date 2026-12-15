@@ -166,7 +166,7 @@ async def test_direct_maintenance_reuses_parsing_only_until_call_exits(
     monkeypatch.setattr(store, '_parse_policy', parse_policy)
     monkeypatch.setattr(replacement, 'parse_intent', parse_intent)
     monkeypatch.setattr(service, 'harden_root_process', lambda: None)
-    monkeypatch.setattr(service.RootNamespace, 'read', read)
+    monkeypatch.setattr(store.RootNamespace, 'read', read)
     for i, recover_only in enumerate((False, True), 1):
         with pytest.raises(StopProbe):
             await service.maintain(recover_only=recover_only)

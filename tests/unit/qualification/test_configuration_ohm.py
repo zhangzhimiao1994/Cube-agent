@@ -605,7 +605,7 @@ def test_service_main_scopes_projection_cache_to_one_invocation(
 ) -> None:
     from types import SimpleNamespace
 
-    from agent_hub.qualification import service
+    from agent_hub.qualification import service, store
 
     q = api()
     scopes = []
@@ -642,7 +642,7 @@ def test_service_main_scopes_projection_cache_to_one_invocation(
     # Exercise the real public maintain() used by both the CLI and recovery.
     monkeypatch.setattr(asyncio, "get_running_loop", lambda: SimpleNamespace(time=lambda: 100.0))
     monkeypatch.setattr(service, "harden_root_process", lambda: None)
-    monkeypatch.setattr(service.RootNamespace, "read", observe_read)
+    monkeypatch.setattr(store.RootNamespace, "read", observe_read)
     monkeypatch.setattr(service, "maintain", observe_scope)
     monkeypatch.setattr(asyncio, "run", run_without_socket)
     for _ in range(2):
