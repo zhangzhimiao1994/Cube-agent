@@ -603,12 +603,15 @@ def test_projection_cache_skips_oversize_and_evicts_at_its_limit(monkeypatch: py
 def test_service_main_scopes_projection_cache_to_one_invocation(
     monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
+    from types import SimpleNamespace
+
     from agent_hub.qualification import service
 
     q = api()
     scopes = []
 
-    async def observe_scope(*, recover_only: bool = False) -> str:
+    async def observe_scope(*, recover_only: bool, deadline: float) -> str:
+        assert deadline == 100.0 + service.MAINTENANCE_TIMEOUT_SECONDS
         assert recover_only is (mode == "--recover-only")
         parser = q._projection_intent_parser.get()
         assert parser is not None
@@ -626,7 +629,10 @@ def test_service_main_scopes_projection_cache_to_one_invocation(
             coroutine.close()
         raise AssertionError("maintenance fixture unexpectedly suspended")
 
-    monkeypatch.setattr(service, "maintain", observe_scope)
+    # Exercise the real public maintain() used by both the CLI and recovery.
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: SimpleNamespace(time=lambda: 100.0))
+    monkeypatch.setattr(service, "harden_root_process", lambda: None)
+    monkeypatch.setattr(service, "_maintain", observe_scope)
     monkeypatch.setattr(asyncio, "run", run_without_socket)
     for _ in range(2):
         assert service.main([mode]) == 0

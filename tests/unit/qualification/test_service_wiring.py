@@ -9,7 +9,7 @@ from typing import Any, Self
 
 import pytest
 
-from agent_hub.qualification import requalify_service, service
+from agent_hub.qualification import configuration, replacement, requalify_service, service, store
 
 
 @pytest.mark.asyncio
@@ -122,3 +122,41 @@ async def test_installed_timer_entry_consumes_requal_api_and_recovers_inside_act
     assert result == ('COMMITTED' if outcome == 'COMMITTED' else 'RECOVERED')
     assert ('recover-in-frame' in events) is (outcome == 'NOT_REQUIRED')
     assert held == {'issuer': False, 'frame': False}
+
+
+@pytest.mark.asyncio
+async def test_direct_maintenance_reuses_parsing_only_until_call_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native crash probes enter maintain directly, without the CLI."""
+    policies: list[bytes] = []
+    intents: list[tuple[str, bytes]] = []
+
+    def parse_policy(raw: bytes) -> object:
+        policies.append(raw)
+        return object()
+
+    def parse_intent(name: str, raw: bytes) -> object:
+        intents.append((name, raw))
+        return object()
+
+    class StopProbe(Exception):
+        pass
+
+    def read(self: object, name: str, *, maximum: int) -> bytes:
+        for raw in (b'one', b'one', b'two'):
+            store.parse_policy(raw)
+            configuration._parse_projection_intent('record', raw)
+        raise StopProbe
+
+    monkeypatch.setattr(store, '_parse_policy', parse_policy)
+    monkeypatch.setattr(replacement, 'parse_intent', parse_intent)
+    monkeypatch.setattr(service, 'harden_root_process', lambda: None)
+    monkeypatch.setattr(service.RootNamespace, 'read', read)
+    for i, recover_only in enumerate((False, True), 1):
+        with pytest.raises(StopProbe):
+            await service.maintain(recover_only=recover_only)
+        assert policies == [b'one', b'two'] * i
+        assert intents == [('record', b'one'), ('record', b'two')] * i
+        assert store._policy_parser.get() is None
+        assert configuration._projection_intent_parser.get() is None

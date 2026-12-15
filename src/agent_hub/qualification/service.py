@@ -85,6 +85,13 @@ async def maintain(*, recover_only: bool = False) -> str:
     # Explicit Root hardening remains before the first credential read even
     # though requalification now runs before the expiry-only issuer scope.
     harden_root_process()
+    # Direct recovery and the CLI must share the same per-call lifetime.
+    # Only parsing is reused. Each snapshot still reads and verifies its inputs.
+    with reuse_policy_parsing(), reuse_projection_intent_parsing():
+        return await _maintain(recover_only=recover_only, deadline=deadline)
+
+
+async def _maintain(*, recover_only: bool, deadline: float) -> str:
     from .requalify_service import requalify
     url = database_url(RootNamespace(Path('/etc/agent-hub')).read('secrets.env', maximum=131072))
     owner_engine=create_async_engine(url,echo=False,hide_parameters=True)
@@ -133,8 +140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':'INERT'}))
         return 0
     try:
-        with reuse_policy_parsing(), reuse_projection_intent_parsing():
-            result = asyncio.run(maintain(recover_only=args.recover_only))
+        result = asyncio.run(maintain(recover_only=args.recover_only))
         print(json.dumps({'schema':'qualification-maintenance-result-v1', 'status':result}))
         return 2 if result == 'HELD_UNKNOWN' else 1 if result == 'FINALIZATION_EXPIRED' else 0
     except Exception:  # noqa: BLE001 - bounded diagnostics only, never traceback/URL/source.
