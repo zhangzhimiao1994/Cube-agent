@@ -102,6 +102,13 @@ function safeSessionRemove(key: string): void {
 }
 
 let accessToken = safeSessionGet(TOKEN_STORAGE_KEY);
+let sessionVersion = 0;
+const expiryListeners = new Set<() => void>();
+
+export function onSessionExpired(listener: () => void) {
+  expiryListeners.add(listener);
+  return () => { expiryListeners.delete(listener); };
+}
 
 function currentAccessToken(): string | null {
   return accessToken ?? safeSessionGet(TOKEN_STORAGE_KEY);
@@ -129,6 +136,7 @@ function encodedFilenameHeader(filename: string): { encoded: string; encoding: "
 }
 
 function rememberSession(token: string, principal: Principal): CurrentUser {
+  sessionVersion++;
   accessToken = token;
   safeSessionSet(TOKEN_STORAGE_KEY, token);
   safeSessionSet(TENANT_STORAGE_KEY, principal.tenant_id);
@@ -136,6 +144,7 @@ function rememberSession(token: string, principal: Principal): CurrentUser {
 }
 
 function clearSession(): void {
+  sessionVersion++;
   accessToken = null;
   safeSessionRemove(TOKEN_STORAGE_KEY);
   safeSessionRemove(TENANT_STORAGE_KEY);
@@ -2290,13 +2299,9 @@ async function errorFromResponse(response: Response): Promise<ApiError> {
   return new ApiError(fallbackMessage, response.status, "invalid_error_response", errorId);
 }
 
-async function request<T>(
-  path: string,
-  init: RequestInit,
-  schema: z.ZodType<T>,
-  decodeResponse?: (response: Response) => Promise<unknown>,
-): Promise<T> {
+async function requestResponse(path: string, init: RequestInit, json: boolean): Promise<Response> {
   let response: Response;
+  const version = sessionVersion;
   const token = currentAccessToken();
   try {
     response = await fetch(uncachedPath(path, init.method), {
@@ -2304,7 +2309,7 @@ async function request<T>(
       cache: "no-store",
       credentials: "include",
       headers: {
-        "Content-Type": "application/json",
+        ...(json ? { "Content-Type": "application/json" } : {}),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(init.headers ?? {}),
       },
@@ -2312,9 +2317,25 @@ async function request<T>(
   } catch {
     throw new ApiError("network request failed", 0, "network_error");
   }
+  // An old request can finish after another login, even with identical token bytes.
+  if (response.status === 401 && path !== "/api/v1/auth/login" && path !== "/api/v1/setup" &&
+      version === sessionVersion && token === currentAccessToken()) {
+    clearSession();
+    for (const listener of expiryListeners) listener();
+  }
   if (!response.ok) {
     throw await errorFromResponse(response);
   }
+  return response;
+}
+
+async function request<T>(
+  path: string,
+  init: RequestInit,
+  schema: z.ZodType<T>,
+  decodeResponse?: (response: Response) => Promise<unknown>,
+): Promise<T> {
+  const response = await requestResponse(path, init, true);
   let payload: unknown;
   try {
     payload = decodeResponse ? await decodeResponse(response) : await response.json();
@@ -2336,25 +2357,7 @@ async function request<T>(
 }
 
 async function requestNoContent(path: string, init: RequestInit): Promise<void> {
-  let response: Response;
-  const token = currentAccessToken();
-  try {
-    response = await fetch(uncachedPath(path, init.method), {
-      ...init,
-      cache: "no-store",
-      credentials: "include",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(init.headers ?? {}),
-      },
-    });
-  } catch {
-    throw new ApiError("network request failed", 0, "network_error");
-  }
-  if (!response.ok) {
-    throw await errorFromResponse(response);
-  }
+  await requestResponse(path, init, true);
 }
 
 async function requestBinary<T>(
@@ -2362,24 +2365,7 @@ async function requestBinary<T>(
   init: RequestInit,
   schema: z.ZodType<T>,
 ): Promise<T> {
-  let response: Response;
-  const token = currentAccessToken();
-  try {
-    response = await fetch(uncachedPath(path, init.method), {
-      ...init,
-      cache: "no-store",
-      credentials: "include",
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(init.headers ?? {}),
-      },
-    });
-  } catch {
-    throw new ApiError("network request failed", 0, "network_error");
-  }
-  if (!response.ok) {
-    throw await errorFromResponse(response);
-  }
+  const response = await requestResponse(path, init, false);
   let payload: unknown;
   try {
     payload = await response.json();
@@ -2450,22 +2436,7 @@ async function requestDownload(path: string): Promise<Blob> {
   ) {
     throw new ApiError("unsupported download URL", 0, "invalid_download_url");
   }
-  let response: Response;
-  const token = currentAccessToken();
-  try {
-    response = await fetch(uncachedPath(path, "GET"), {
-      cache: "no-store",
-      credentials: "include",
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-    });
-  } catch {
-    throw new ApiError("network request failed", 0, "network_error");
-  }
-  if (!response.ok) {
-    throw await errorFromResponse(response);
-  }
+  const response = await requestResponse(path, {}, false);
   return response.blob();
 }
 

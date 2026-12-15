@@ -10,15 +10,20 @@ export function LoginPage() {
   const navigate = useNavigate();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     setError(null);
     try {
       await auth.login(username, password);
       navigate("/", { replace: true });
     } catch (caught) {
+      setSubmitting(false);
+      setPassword("");
       setError(
         caught instanceof ApiError && caught.code === "invalid_credentials"
           ? "账号或密码不对，请再检查一次。"
@@ -41,6 +46,9 @@ export function LoginPage() {
           <h2>登录工作台</h2>
           <p className="field-help">继续处理对话、计划任务、工具审批和系统配置。</p>
         </div>
+        {auth.sessionExpired && (
+          <p role="status">登录已过期，请重新登录。使用原账号登录后将尝试重新打开刚才的会话，不会自动重新提交操作。</p>
+        )}
         <label>
           用户名
           <input
@@ -61,7 +69,7 @@ export function LoginPage() {
           />
         </label>
         {error && <p role="alert">{error}</p>}
-        <button type="submit">进入工作台</button>
+        <button type="submit" disabled={submitting}>进入工作台</button>
       </form>
     </section>
   );

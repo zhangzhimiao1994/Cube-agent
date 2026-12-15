@@ -2,8 +2,10 @@ import {
   Fragment,
   createContext,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,11 +13,14 @@ import {
 import { Navigate, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientContext, QueryClientProvider } from "@tanstack/react-query";
 
-import { ApiError, api, type CurrentUser } from "../api/client";
+import { ApiError, api, type CurrentUser, onSessionExpired } from "../api/client";
 
 type AuthState = {
   user: CurrentUser | null;
   loading: boolean;
+  sessionExpired: boolean;
+  resumeConversationId: string | null;
+  trackConversation(id: string | null): () => void;
   login(username: string, password: string): Promise<void>;
   setup(code: string, username: string, password: string): Promise<void>;
   logout(): Promise<void>;
@@ -33,6 +38,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [loading, setLoading] = useState(true);
   const identityVersion = useRef(0);
+  const activeConversation = useRef<string | null>(null);
+  const [expired, setExpired] = useState<{ actor: string; conversationId: string | null } | null>(null);
+  const [resumeConversationId, setResumeConversationId] = useState<string | null>(null);
+  const trackConversation = useCallback((id: string | null) => {
+    if (resumeConversationId !== null) setResumeConversationId(null);
+    activeConversation.current = id;
+    return () => { activeConversation.current = null; };
+  }, [resumeConversationId]);
 
   useEffect(() => {
     const deniedQueries = new WeakMap<object, ApiError>();
@@ -56,12 +69,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
   }, [cacheClient]);
 
+  // Clearing while observers are mounted can immediately restart their reads.
+  useEffect(() => () => {
+    if (cacheClient !== cacheClientRef.current) cacheClient?.clear();
+  }, [cacheClient]);
+
   function retireCache() {
     const previous = cacheClientRef.current;
     if (!previous) return;
     // Late queries and mutation callbacks keep the retired client, never the next identity's cache.
-    void previous.cancelQueries();
-    previous.clear();
+    void previous.cancelQueries({}, { silent: true });
     const next = new QueryClient({ defaultOptions: previous.getDefaultOptions() });
     cacheClientRef.current = next;
     setCacheClient(next);
@@ -92,8 +109,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  async function changeIdentity(action: () => Promise<CurrentUser | null>) {
+  useLayoutEffect(() => {
+    if (!user) return;
+    const version = identityVersion.current;
+    return onSessionExpired(() => {
+      if (version !== identityVersion.current) return;
+      identityVersion.current++;
+      setExpired({ actor: actorKey(user), conversationId: activeConversation.current });
+      setUser(null);
+      retireCache();
+    });
+  }, [user]);
+
+  async function changeIdentity(action: () => Promise<CurrentUser | null>, allowReturn = false) {
     const version = ++identityVersion.current;
+    setResumeConversationId(null);
+    if (!allowReturn) setExpired(null);
     setLoading(true);
     setUser(null);
     retireCache();
@@ -101,6 +132,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const current = await action();
       if (version === identityVersion.current) {
         if (current && cacheClientRef.current) cacheActors.set(cacheClientRef.current, actorKey(current));
+        if (allowReturn && current && expired?.actor === actorKey(current)) {
+          setResumeConversationId(expired.conversationId);
+        }
+        setExpired(null);
         setUser(current);
       }
     } finally {
@@ -112,8 +147,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => ({
       user,
       loading,
+      sessionExpired: expired !== null,
+      resumeConversationId,
+      trackConversation,
       async login(username, password) {
-        await changeIdentity(() => api.login(username, password));
+        await changeIdentity(() => api.login(username, password), true);
       },
       async setup(code, username, password) {
         await changeIdentity(() => api.setup(code, username, password));
@@ -131,7 +169,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         );
       },
     }),
-    [loading, user],
+    [loading, user, expired, resumeConversationId, trackConversation],
   );
 
   return <AuthContext.Provider value={value}>{cacheClient

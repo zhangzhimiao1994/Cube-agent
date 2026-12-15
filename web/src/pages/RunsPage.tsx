@@ -1,7 +1,7 @@
 import { resolutionTimeoutMeta } from "../lib/resolutionTimeout";
 import "../conversation-workspace.css";
 import { skipToken, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, FormEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { z } from "zod";
@@ -6623,7 +6623,8 @@ export function RunsPage() {
 }
 
 function RunsPageForActor() {
-  const { user: permissionActor, hasPermission } = useAuth();
+  const { user: permissionActor, hasPermission, resumeConversationId, trackConversation } = useAuth();
+  const [reopenedId] = useState(resumeConversationId);
   const permissionActorKey = [permissionActor?.tenant_id, permissionActor?.user_id, permissionActor?.role];
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -6673,7 +6674,7 @@ function RunsPageForActor() {
   const [workflowId, setWorkflowId] = useState("");
   const [agentIds, setAgentIds] = useState<string[]>([]);
   const [conversationId, setConversationId] = useState(
-    () => linkedConversationId ?? newConversationId(),
+    () => linkedConversationId ?? reopenedId ?? newConversationId(),
   );
   const [projectId, setProjectId] = useState("default");
   const [projectLabel, setProjectLabel] = useState("");
@@ -6953,6 +6954,7 @@ function RunsPageForActor() {
     Boolean(selectedRun.data) ||
     Boolean(conversationRunCache[activeConversationId]) ||
     linkedConversationId === activeConversationId ||
+    reopenedId === activeConversationId ||
     Boolean(listedConversationMetadata) ||
     runListItems.some((run) => run.conversation_id === activeConversationId);
   const activeConversation = useQuery({
@@ -6964,6 +6966,10 @@ function RunsPageForActor() {
   });
   const activeConversationDenied =
     deniedReads.conversation.has(activeConversationId) || isConversationReadDenied(activeConversation.error);
+  // A generated ID or a URL alone is not evidence of a readable conversation.
+  const confirmedId = !activeConversationDenied && activeConversation.data?.conversation_id === activeConversationId
+    ? activeConversationId : null;
+  useLayoutEffect(() => trackConversation(confirmedId), [trackConversation, confirmedId]);
   const currentConversationArchived = !activeConversationDenied && Boolean(activeConversation.data?.archived_at);
   const importConversation = activeConversation.isError ? undefined : activeConversation.data;
   const canCreateRun = hasPermission("run:create");
